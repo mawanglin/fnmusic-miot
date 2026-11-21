@@ -1,21 +1,19 @@
 # fnmusic-miot
 
-小米 / 红米智能音箱（小爱音箱）控制层，**原生运行于 fnOS（飞牛音乐）**，不依赖 Docker。
+小米 / 红米智能音箱（小爱音箱）控制层，原生运行于 fnOS（飞牛音乐），不依赖 Docker。
 
-把「飞牛音乐」当成曲库与取流源，让局域网里的小爱音箱能直接点播本地歌曲、收藏、音乐库，并通过语音口令播控。需要在线音源（QQ / 网易 / 酷狗 / 酷我）时，可选安装 `fnmusic-ext` 作为增强层；**不装也完全可用**（仅缺少在线榜单与在线流）。
+以飞牛音乐为曲库与取流源，让局域网内的小爱音箱直接点播本地歌曲、收藏、音乐库，并通过语音口令播控。需要在线音源（QQ / 网易 / 酷狗 / 酷我）时可选装 `fnmusic-ext`；不装也完全可用，仅缺在线榜单与在线流。
 
 ## 功能特性
 
-- 设备管理、在线状态、播放 / 暂停 / 上下首 / 音量 / 拖动进度条
+- 设备管理、播放 / 暂停 / 上下首 / 音量 / 进度拖动
 - 语音口令：点播（`播放晴天`）、控制（`音量调到 30`）、自定义口令词（中文无乱码）
-- 本地曲库视图：收藏、各音乐库、全部歌曲；在线榜单（需 `fnmusic-ext`）
-- **语音搜索与面板搜索都直接接入飞牛音乐搜索**，无需额外配置搜索源：面板搜索框输入后弹出飞牛全库结果（本地 + `fnmusic-ext` 在线音源），点击即播，播放链路复用 `/api/v1/songs/:id/play?access_token=…` + `/mina/play-url`；后端由 `/compat/library-search?full=1` 提供完整候选（要求同源网关注入的 Bearer 令牌）
+- 本地曲库：收藏、音乐库、全部歌曲；在线榜单（需 `fnmusic-ext`）
+- 语音与面板搜索均直接接入飞牛音乐全库搜索，点击即播
 - DLNA 投放、封面 / 歌词
-- fnOS 桌面「独立 app」入口；**显示比例固定 100%**；顶栏不显示标题文字，改为**定制连接图标（内嵌 PNG）+ 三个状态圆点**：音箱（红/蓝/绿 = 断开/待机/播放中）、控制层（红/绿 = 断开/在线）、曲库（红/绿，带歌曲数 = 未连接/已索引）。三个圆点下移 4px，与图标中间两根短竖条的垂直中心对齐；圆点悬停显示提示，图标无提示，全部去掉 help 问号光标；主题切换并入应用栏「选择设备」之前；无工具条、无缩放/刷新/全屏按钮；`/console` 为兼容跳转
-- 桌面布局：圆形「继续播放」(44px) / 歌单选择器 / 搜索栏 (240px) 同排同高（「继续播放」移到歌单框之前），剩余宽度全部给歌单框；搜索栏去掉占位文字但输入文字清晰可见；底部收缩播放器的已播时长在进度条前端、总时长在末端，控制图标垂直居中
-- 手机端：工具行三个控件压成一行且**全部 44px 同高**（继续播放圆钮 / 歌单框 / 搜索圆钮，「继续播放」在最前）；点圆形搜索会展开**铺满整行、同为 44px**、完全盖住下层歌单框的输入框，点外部收起；窄屏下把搜索输入字号锁为 16px 并收紧 viewport（仅手机/窄屏），避免 iOS 聚焦输入时自动放大页面；收缩播放条与全屏播放器底部控件各上移 20px 避开屏幕圆角和 homebar，**列表 20px 底部留白、播放条、播放条下方留白统一为 `#f8f8fc`**（暗色主题回落到 `--md-surface`）；全屏主播放键为 60px 正圆并隐藏「左滑看歌词 / 右滑看封面」提示
-- 触屏按压反馈（手机 / 窄屏）：去掉 iOS 点击高亮与 M3 `:hover` 残留的灰色圆底，改为**按下时图标变主题色 `--md-primary`**；紫底白图标的主播放键按下时改浅紫底 + 紫色图标；用 `.pt-pressed` 类兜底 iOS 上纯 CSS `:active` 不触发的问题，松开约 110ms 后恢复。桌面端不受影响
-- AI 对话「播报结束未确认」的终态残留提示会自动隐藏并清理后端状态；应用图标为**正圆形透明底**的紫粉渐变音箱图标（2.2.1 起，`ui/images/miot_256.png`、`miot_64.png`、`ICON*.PNG` 与 `static/icon.*` 同源）
+- fnOS 桌面独立 app 入口
+- AI 对话：自定义模型与角色、联网搜索开关、触发词约束；日期 / 天气问答带时间与城市锚点；长回答分段播报
+- 飞牛音乐网关地址自动发现，端口可自定义（默认 8775 / 8776），网络瞬时失败自动重试
 
 ## 架构
 
@@ -30,12 +28,9 @@
 
 ## 上游项目
 
-本项目基于上游开源项目 **[songloft-org/songloft-plugin-miot](https://github.com/songloft-org/songloft-plugin-miot)** 衍生而来，复用了其 miot 控制层的核心思路与协议适配，并针对 fnOS（飞牛音乐）做了原生运行化改造（去 Docker、去 Python 依赖、接入飞牛音乐搜索与取流）。
+基于开源项目 [songloft-org/songloft-plugin-miot](https://github.com/songloft-org/songloft-plugin-miot) 衍生，复用其 miot 控制层核心思路与协议适配，针对 fnOS（飞牛音乐）做了原生运行化改造（去 Docker、去 Python 依赖、接入飞牛音乐搜索与取流）。需要通用（非飞牛音乐定制）的小爱音箱控制方案，请直接参考上游项目。
 
-- 上游仓库：<https://github.com/songloft-org/songloft-plugin-miot>
-- 若你希望使用通用（非飞牛音乐定制）的小爱音箱控制方案，请直接参考上游项目。
-
-> **本项目不使用 Songloft 宿主，也不使用 `.jsplugin.zip` 插件格式**：交付物只有 fnOS 独立应用（`.fpk`）。上游的插件机制仅作为控制逻辑的来源参考；飞牛音乐本身没有可嵌入自定义 UI 页面的插件扩展点。早期实验性的「Songloft 薄壳插件」已废弃并移除，请勿在任何 Release 中安装它。
+> 本项目不使用 Songloft 宿主，也不使用 `.jsplugin.zip` 插件格式；交付物只有 fnOS 独立应用（`.fpk`）。
 
 ## 依赖
 
@@ -94,15 +89,15 @@ cd miot-service && npm install --no-audit --no-fund && npm run build:all
 3. **已登录但没有启用的音箱** →「第 2 步：启用要控制的音箱」，区分"没找到音箱"（请确认已绑定到该账号）和"没勾选音箱"。
 4. 登录并启用了至少一台音箱后，提示自动消失。账号加载完成前不显示，避免误报。
 
-## 飞牛音乐网关地址（自动探测，三层兜底）
+## 飞牛音乐网关地址（自动发现 + 手动设置）
 
-本应用经 fnOS 的 HTTP 网关访问飞牛音乐，网关端口因机器而异（常见 5666，可被改动）。端口不对会表现为「歌曲加载失败 fetch failed」，所以做了三层保护：
+本应用经 fnOS 的 HTTP 网关访问飞牛音乐，网关端口因机器而异（6688 / 5666 / 51666 / 任意自定义），端口不对会表现为「歌曲加载失败 fetch failed」。合并上游 2.3.x 后分工如下：
 
-1. **安装时**：先读 `/usr/trim/etc/network_gateway_setting.conf`，再用 `miot-service/scripts/detect-gateway.mjs` 实地验证——逐个端口请求 `/music/api/v1/initialization/state`，只有返回飞牛音乐特有的 JSON（数字 `code` + `data.initialized`）才采信，不会误连别的 HTTP 服务。
-2. **运行中**：请求飞牛音乐连接失败（拒绝 / 超时 / 解析失败）时，自动重新探测并切换地址、重试一次（15 秒内不重复探测），并刷新曲库索引。
-3. **设置页**：探测不到时，主界面顶部和「歌曲加载失败」处会直接提示原因并引导到 **设置 → 飞牛音乐**，可「自动探测」「测试连接」「保存」；保存后立即生效，无需重启。手动保存的地址（`<数据目录>/fnmusic-gateway.json`）优先于自动探测与 `.env`，不会被自动覆盖；「恢复自动探测」可清除。
+1. **安装时**（`packaging/fpk/cmd/_common`，上游逻辑为主）：解析 `/usr/trim/etc/network_gateway_setting.conf`（兼容 JSON / key=value / ini），纠正脚本自动生成但已过时的 `FNMUSIC_BASE_URL`，保留用户手填的地址与「强制 HTTPS」固化的地址；fork 额外用随包 Node 跑 `miot-service/scripts/detect-gateway.mjs` 实地验证（请求 `/music/api/v1/initialization/state`，只采信飞牛音乐特有的响应）。
+2. **运行时自动发现**（上游 `miot-service/host/gateway.mjs`）：基址探测失败时按「配置文件 → 环境变量 → 本机 LISTEN 端口 × 回环 / 所有 LAN IP」逐个验证，支持强制 HTTPS，命中后写回 `.env`；fork 额外在**已登录后**连接失败时也触发恢复并重试一次（`adapter/fnmusic.mjs` 的 `recoverBaseUrl`）。
+3. **设置页**（fork，`miot-service/host/gateway-settings.mjs`）：探测不到时主界面会提示并引导到 **设置 → 飞牛音乐**，可「自动探测」「测试连接」，填写后离开输入框即保存，立即生效。手动地址（`<数据目录>/fnmusic-gateway.json`）优先于自动发现，不会被覆盖；「恢复自动探测」可清除。
 
-相关接口（需令牌）：`GET /fnmusic/status`、`POST /fnmusic/test`、`/fnmusic/detect`、`/fnmusic/config`。探测逻辑与测试见 `miot-service/host/gateway.mjs`、`miot-service/tests/gateway.test.mjs`（`npm test`）。
+相关接口（需令牌）：`GET /fnmusic/status`、`POST /fnmusic/test`、`/fnmusic/detect`、`/fnmusic/config`。测试见 `miot-service/tests/gateway.test.mjs`（`npm test`）。
 
 ## AI 模型连接（OpenAI / Anthropic 两种格式）
 
@@ -126,9 +121,10 @@ cd miot-service && npm install --no-audit --no-fund && npm run build:all
 
 ## 配置
 
-- 语音口令、设备绑定、播放偏好等均在控制台 UI 内配置，持久化于应用数据目录
-- 无 `fnmusic-ext` 时：在线榜单与在线流自动隐藏，其余功能不受影响
-- 调试端点：`http://<NAS>:8775/compat/status`、`/compat/library-search?q=关键词`
+- 语音口令、设备绑定、播放偏好、AI 模型与角色均在面板「设置」内配置，持久化于应用数据目录
+- 端口默认 8775（控制层）/ 8776（控制台），在「设置 → 设备 → 服务端口」中可改，升级不会覆盖
+- 调试端点：`http://<NAS>:<MIOT_PORT>/compat/status`、`/compat/library-search?q=关键词`
+- 排障：面板「设置 → 工具箱 → 导出诊断日志」
 
 ## 开源协议
 

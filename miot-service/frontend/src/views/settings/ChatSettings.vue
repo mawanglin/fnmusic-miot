@@ -37,7 +37,7 @@ const webSearchAvailable = computed(() => !effectiveAnthropic.value && (config.a
 const connectionIdentity = computed(() => JSON.stringify({
   connection: config.connection, api_url: config.api_url, api_key: config.api_key,
   model: config.model, timeout: config.timeout, api_protocol: config.api_protocol,
-  customHeaders: customHeaders.value, web_search_enabled: config.web_search_enabled,
+  customHeaders: customHeaders.value, web_search_enabled: config.web_search_enabled, city: config.city,
   shared: config.connection === 'analysis' ? state.config?.ai_config : undefined,
 }));
 function setWebSearch(enabled: boolean) {
@@ -151,7 +151,7 @@ watch([
   () => state.chatStatus?.memory_revision,
 ], () => { void refreshSafely(); });
 watch(connectionIdentity, () => { testVersion++; connectionTest.value = null; }, { flush: 'sync' });
-watch(() => [config.enabled, config.resume_music, config.waiting_feedback, config.memory_enabled, config.summary_enabled,
+watch(() => [config.enabled, config.require_trigger, config.bypass_native_commands, config.resume_music, config.waiting_feedback, config.memory_enabled, config.summary_enabled,
   config.fallback_enabled, config.streaming_enabled, config.web_search_enabled, config.context_turns > 0, config.connection, config.api_protocol],
 () => autoSave());
 onMounted(() => { void action(async () => { Object.assign(config, await get<ChatConfig>('/chat/config')); triggers.value = config.trigger_words.join('、'); customHeaders.value = JSON.stringify(config.custom_headers || {}, null, 2); savedConfig.value = JSON.stringify(config); lastContextTurns.value = config.context_turns || 3; loaded.value = true; void get<{ streaming: boolean; }>('/chat/capabilities').then(value => { if (alive) streamingAvailable.value = value.streaming; }).catch(() => { }); await refresh(); }); });
@@ -163,11 +163,13 @@ const safeAction = (run: () => Promise<void>) => { if (alive) void action(run); 
 <template>
   <fieldset class="chat-settings" :disabled="busy || !loaded">
     <p v-if="error" role="alert" class="chat-error">{{ error }}</p>
-    <SectionCard title="AI 对话" description="与音乐口令分析分别启用。默认说“请问……”开始，回答后可继续追问。">
+    <SectionCard title="AI 对话" description="与音乐口令分析分别启用。默认须说“请问……”才开始，回答后可继续追问；设备控制指令保留小爱自己的答复。">
       <div class="form-body">
       <SettingRow title="启用 AI 对话"><SlSwitch v-model="config.enabled" :disabled="!loaded || busy" aria-label="启用 AI 对话" /></SettingRow>
       <p v-if="!state.config.conversation_monitor_enabled">语音问答需要对话监听。<SlButton label="一并开启监听" variant="outlined" @click="safeAction(async () => { await saveConfig({ conversation_monitor_enabled: true }); })" /></p>
       <label class="chat-field">触发词（用顿号或逗号分隔）<SlInput v-model="triggers" aria-label="问答触发词" @change="autoSave()" /></label>
+      <SettingRow title="必须说触发词" subtitle="没有触发词的语音不会启动 AI；上一轮回答后的追问仍可免触发词。"><SlSwitch v-model="config.require_trigger" :disabled="!loaded || busy" aria-label="必须说触发词" /></SettingRow>
+      <SettingRow title="不代答设备控制指令" subtitle="开关灯、调空调等已由小爱执行的口令，不再发一份给自定义模型抢答。"><SlSwitch v-model="config.bypass_native_commands" :disabled="!loaded || busy" aria-label="不代答设备控制指令" /></SettingRow>
       <SettingRow title="每轮回答后恢复原音乐"><SlSwitch v-model="config.resume_music" aria-label="回答后恢复音乐" /></SettingRow>
       <SettingRow title="等待时播报提示" subtitle="提问后说“收到，正在思考”，模型请求同时开始。"><SlSwitch v-model="config.waiting_feedback" aria-label="等待时播报提示" /></SettingRow>
       <p>追问仍需唤醒音箱。分组播放时全组暂停，仅提问设备回答；播报结束无法确认时保持暂停。DLNA 投放中请先停止投放。</p>
@@ -236,8 +238,9 @@ const safeAction = (run: () => Promise<void>) => { if (alive) void action(run); 
       <p>普通连接可保留兼容模式。自定义服务的内置搜索可尝试搜索工具模式，需服务商和模型支持 Responses。切换后请重新测试。</p>
       <AIHeadersField v-if="config.connection === 'independent'" v-model="customHeaders" label="问答自定义请求头" @change="autoSave()" />
       <label class="chat-field">请求超时（1–30 秒）<SlInput :model-value="String(config.timeout)" type="number" aria-label="问答超时" @change="autoSave()" @update:model-value="config.timeout = Number($event)" /></label>
+      <label class="chat-field">常用城市<SlInput v-model="config.city" aria-label="常用城市" placeholder="例如：浙江嘉兴" maxlength="100" @change="autoSave()" /><small>回答天气等地点相关问题时默认使用此城市，会自动写入提问；需配合联网搜索获取实时天气。留空则不注入。</small></label>
       <label class="chat-field">角色提示词<textarea v-model="config.system_prompt" class="sl-input chat-textarea" aria-label="角色提示词" maxlength="4000" @change="autoSave()"></textarea></label>
-      <SettingRow title="音乐口令未命中后交给 AI"><SlSwitch v-model="config.fallback_enabled" aria-label="兜底问答" /></SettingRow>
+      <SettingRow title="音乐口令未命中后交给 AI" subtitle="仅在说了触发词或追问窗口内生效；开启「必须说触发词」后不会让设备口令变成提问。"><SlSwitch v-model="config.fallback_enabled" aria-label="兜底问答" /></SettingRow>
       <label class="chat-field">追问窗口（秒，0 关闭）<SlInput :model-value="String(config.followup_seconds)" type="number" aria-label="追问窗口" @change="autoSave()" @update:model-value="config.followup_seconds = Number($event)" /></label>
       <p>追问窗口决定哪些话交给 AI；历史上下文决定 AI 能参考哪些问答。</p>
       <SettingRow title="实时显示回答" subtitle="逐步显示模型生成的文字，音箱仍等待完整回答后播报。接口不支持时可关闭。"><SlSwitch v-model="config.streaming_enabled" aria-label="实时显示回答" /></SettingRow>

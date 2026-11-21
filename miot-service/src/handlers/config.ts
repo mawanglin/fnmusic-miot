@@ -17,6 +17,21 @@ import { validateAIHeaders } from '../utils/ai_headers';
 
 const SEARCH_PRIORITIES: SearchPriority[] = ['parallel', 'local_first', 'external_first'];
 
+// 控制层端口从宿主 /compat/status 的 public_port 读取（来源 MIOT_PUBLIC_PORT），
+// 供面板「自动填充」在没有推荐地址时兜底；进程内只取一次，避免每次 /config 往返。
+let cachedControlPort = 0;
+async function readControlPort(): Promise<number> {
+  if (cachedControlPort) return cachedControlPort;
+  try {
+    const status = await callHostAPI<{ public_port?: number }>(
+      'GET', '/compat/status', undefined, { timeoutMs: 1500 },
+    );
+    const p = Number(status?.public_port);
+    if (Number.isFinite(p) && p > 0 && p <= 65535) cachedControlPort = p;
+  } catch { /* 宿主暂不可用时返回 0，前端仍可用服务端推荐地址 */ }
+  return cachedControlPort;
+}
+
 function normalizeSearchPriority(value: unknown): SearchPriority {
   return typeof value === 'string' && SEARCH_PRIORITIES.includes(value as SearchPriority)
     ? value as SearchPriority
@@ -87,6 +102,7 @@ export function registerConfigHandlers(
         success: true,
         data: {
           server_host: config.server_host,
+          control_port: await readControlPort(),
           conversation_monitor_enabled: config.conversation_monitor_enabled,
           voice_command_enabled: config.voice_command_enabled,
           voice_memory_enabled: config.voice_memory_enabled,
@@ -106,6 +122,7 @@ export function registerConfigHandlers(
           external_search_no_import: !!config.external_search_no_import,
           search_priority: normalizeSearchPriority(config.search_priority),
           music_api_model_disabled: config.music_api_model_disabled || [],
+          music_api_model_enabled: config.music_api_model_enabled || [],
           music_api_model_defaults: [...DEFAULT_MUSIC_API_MODELS],
           indicator_light_enabled: !!config.indicator_light_enabled,
           interrupt_tts_hint_enabled: !!config.interrupt_tts_hint_enabled,
@@ -340,6 +357,13 @@ export function registerConfigHandlers(
       if (body.debug_log_enabled !== undefined) {
         config.debug_log_enabled = !!body.debug_log_enabled;
         setDebugLog(config.debug_log_enabled);
+        // 全局开关：通知宿主（Node 侧）同步门控推流 [ACCESS] 访问日志。
+        // 失败不影响配置保存——宿主重启后也会从 storage 读初始值。
+        try {
+          await callHostAPI('POST', '/diagnostics/debug-mode', { enabled: config.debug_log_enabled });
+        } catch (e) {
+          songloft.log.warn('[config] sync debug-mode to host failed: ' + String(e));
+        }
       }
 
       if (body.hourly_chime_resume_enabled !== undefined) {
@@ -356,13 +380,24 @@ export function registerConfigHandlers(
         config.max_song_index = Math.max(1000, Math.min(100000, Number(body.max_song_index) || 10000));
       }
 
-      // 更新 music_api_model_disabled（显式禁用 Music API 的型号清单）
-      if (body.music_api_model_disabled !== undefined) {
-        config.music_api_model_disabled = Array.isArray(body.music_api_model_disabled)
+      // 更新 music_api_model_disabled / music_api_model_enabled
+      // 两个清单互斥：用户显式启用优先于默认清单，显式禁用优先于一切。
+      const normalizeModels = (value: unknown): string[] => Array.isArray(value)
+        ? value
+            .filter((m: any) => typeof m === 'string' && m.trim())
+            .map((m: string) => m.trim().toUpperCase())
+        : [];
+      if (body.music_api_model_disabled !== undefined || body.music_api_model_enabled !== undefined) {
+        const disabled = new Set(normalizeModels(body.music_api_model_disabled !== undefined
           ? body.music_api_model_disabled
-              .filter((m: any) => typeof m === 'string' && m.trim())
-              .map((m: string) => m.trim().toUpperCase())
-          : [];
+          : config.music_api_model_disabled));
+        const enabled = new Set(normalizeModels(body.music_api_model_enabled !== undefined
+          ? body.music_api_model_enabled
+          : config.music_api_model_enabled));
+        // 同一型号不能既显式启用又显式禁用：以「显式禁用」为准。
+        for (const model of disabled) enabled.delete(model);
+        config.music_api_model_disabled = Array.from(disabled);
+        config.music_api_model_enabled = Array.from(enabled);
       }
 
       // 更新 ai_config

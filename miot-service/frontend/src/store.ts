@@ -1,6 +1,6 @@
 import type { ChatStatus } from '../../src/chat/types';
 import { computed, reactive, watch } from 'vue';
-import { del, get, messageOf, pluginWebSocketUrl, post, query } from './api';
+import { del, get, hostRequest, messageOf, pluginWebSocketUrl, post, query } from './api';
 import type {
   Account,
   AccountDevices,
@@ -25,6 +25,7 @@ import type {
 
 const defaultConfig: MiotConfig = {
   server_host: '',
+  control_port: 0,
   server_host_status: 'empty',
   suggested_addresses: [],
   conversation_monitor_enabled: false,
@@ -49,6 +50,7 @@ const defaultConfig: MiotConfig = {
   external_search_no_import: false,
   search_priority: 'parallel',
   music_api_model_disabled: [],
+  music_api_model_enabled: [],
   music_api_model_defaults: [],
   indicator_light_enabled: false,
   interrupt_tts_hint_enabled: false,
@@ -105,6 +107,8 @@ export const state = reactive({
   config: { ...defaultConfig } as MiotConfig,
   configLoaded: false,
   configSaving: false,
+  /** 首次安装 / 老版本升级后的服务端口引导是否待处理（宿主 .json 标记）。 */
+  portSetupPending: false,
   accounts: [] as Account[],
   devices: [] as AccountDevices[],
   groups: [] as DeviceGroup[],
@@ -301,6 +305,7 @@ export async function loadConfig(): Promise<void> {
     suggested_addresses: Array.isArray(config?.suggested_addresses) ? config.suggested_addresses : [],
     external_search_sources: Array.isArray(config?.external_search_sources) ? config.external_search_sources : [],
     music_api_model_disabled: Array.isArray(config?.music_api_model_disabled) ? config.music_api_model_disabled : [],
+    music_api_model_enabled: Array.isArray(config?.music_api_model_enabled) ? config.music_api_model_enabled : [],
     music_api_model_defaults: Array.isArray(config?.music_api_model_defaults) ? config.music_api_model_defaults : [],
     ai_config: config?.ai_config && typeof config.ai_config === 'object' ? { ...config.ai_config } : {},
   };
@@ -1018,7 +1023,32 @@ export async function initialize(): Promise<void> {
   } finally {
     state.loading = false;
   }
+  // 首次安装 / 老版本升级引导：若宿主标记待处理，直接进入「设置 → 设备（服务端口）」。
+  void checkPortSetupGuide();
   connectDevicesInBackground();
+}
+
+/**
+ * 检查宿主侧端口引导标记（port_setup_state.json，由安装/升级脚本写入）。
+ * 命中时把面板直接带到「设置 → 设备（服务端口）」，让用户在引导页手动填写或一键填充
+ * 两个可用随机端口。检查失败只吞掉，主流程不因此受阻。
+ */
+async function checkPortSetupGuide(): Promise<void> {
+  try {
+    const cfg = await hostRequest<{ pending?: boolean }>('GET', '/ports/config');
+    if (cfg && cfg.pending) {
+      state.portSetupPending = true;
+      navigation.page = 'settings';
+      navigation.settingsCategory = 'device';
+    }
+  } catch {
+    /* 引导检查失败不阻断主流程；用户仍可在设置里手动找到该入口 */
+  }
+}
+
+/** 用户在引导页「应用端口」或「保持默认」后清除待处理状态。 */
+export function clearPortSetupPending(): void {
+  state.portSetupPending = false;
 }
 
 async function connectDevicesInBackground(): Promise<void> {

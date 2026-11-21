@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   probe, detect, readGatewayConf, normalizeBaseUrl, createGatewaySettings, createGatewayManager, FINGERPRINT_PATH,
-} from '../host/gateway.mjs';
+} from '../host/gateway-settings.mjs';
 import { createFnMusicClient } from '../adapter/fnmusic.mjs';
 
 function serve(handler) {
@@ -149,4 +149,29 @@ test('manager.recover：自动模式找到则切换，且 15s 内不重复探测
     assert.equal(second, null); // 节流窗口内直接返回
     assert.ok(first === null || typeof first === 'string');
   } finally { good.s.close(); }
+});
+
+test('管理器接入上游发现引擎：自动模式换地址并写回 .env；手动模式不被覆盖', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-disc-'));
+  const calls = { discover: 0, persist: [] };
+  const discovery = {
+    state: { last: { at: Date.now() } },
+    async discover() { calls.discover++; return { ok: true, baseUrl: 'http://127.0.0.1:5666', port: 5666, source: 'conf' }; },
+    persist(found) { calls.persist.push(found.baseUrl); },
+  };
+  const settings = createGatewaySettings(dir);
+  const mgr = createGatewayManager({ settings, envBaseUrl: 'http://127.0.0.1:6688', log: { warn() {}, info() {} }, discovery });
+  assert.equal(await mgr.recover('http://127.0.0.1:6688'), 'http://127.0.0.1:5666');
+  assert.equal(calls.discover, 1);
+  assert.deepEqual(calls.persist, ['http://127.0.0.1:5666']);
+  // 用户主动「自动探测」会清掉引擎缓存
+  const r = await mgr.detectNow();
+  assert.equal(r.found, true);
+  assert.equal(discovery.state.last, null);
+
+  settings.saveManual('http://10.0.0.2:5666');
+  const manual = createGatewayManager({ settings, envBaseUrl: 'http://127.0.0.1:6688', log: { warn() {}, info() {} }, discovery });
+  assert.equal(manual.mode, 'manual');
+  assert.equal(await manual.recover('http://10.0.0.2:5666'), null);
+  fs.rmSync(dir, { recursive: true, force: true });
 });

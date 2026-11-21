@@ -15,6 +15,9 @@ import { state } from '../store';
 import { openSelect } from '../ui/selectState';
 
 const isNarrow = ref(typeof window !== 'undefined' && window.innerWidth < 600);
+// 构建时注入的版本号（vite.config.ts define），经 script 变量供模板使用，
+// 避免模板里直接写 __APP_VERSION__ 被编译成渲染上下文属性访问。
+const appVersion = __APP_VERSION__;
 const categories = [
   { id: 'device', title: '设备', subtitle: '服务器、账号和设备分组', icon: 'speaker_group', component: DeviceSettings },
   { id: 'library', title: '飞牛音乐', subtitle: '曲库连接地址与探测', icon: 'link', component: LibrarySettings },
@@ -58,6 +61,7 @@ function categoryStatus(category: (typeof categories)[number]): { label: string;
   }
   if (category.id === 'voice') return { label: state.config.conversation_monitor_enabled ? '运行中' : '未启用', tone: state.config.conversation_monitor_enabled ? 'success' : 'neutral' };
   if (category.id === 'schedule') return { label: state.config.scheduled_tasks_enabled ? '已启用' : '已暂停', tone: state.config.scheduled_tasks_enabled ? 'success' : 'neutral' };
+  if (category.id === 'device' && state.portSetupPending) return { label: '待设置', tone: 'warning' };
   return null;
 }
 const showMobileMenu = computed(() => isNarrow.value && !navigation.settingsCategory);
@@ -96,6 +100,7 @@ onUnmounted(() => window.removeEventListener('resize', updateWidth));
       <div class="settings-appbar-inner">
         <AppBar :title="appbarTitle" back @back="back">
           <SlStatusChip v-if="state.configSaving" label="保存中" tone="info" icon="save" />
+          <span class="settings-version" :title="`版本 v${appVersion}`">v{{ appVersion }}</span>
         </AppBar>
       </div>
     </div>

@@ -5,18 +5,16 @@ import SettingRow from '../../ui/SettingRow.vue';
 import SlButton from '../../ui/SlButton.vue';
 import SlCheckbox from '../../ui/SlCheckbox.vue';
 import SlInput from '../../ui/SlInput.vue';
-import SlSelect from '../../ui/SlSelect.vue';
 import SlSwitch from '../../ui/SlSwitch.vue';
 import SlDisclosure from '../../ui/SlDisclosure.vue';
 import DLNAReceiverSettings from './DLNAReceiverSettings.vue';
+import PortSettings from './PortSettings.vue';
 import { postEnvelope } from '../../api';
 import { navigation } from '../../runtime';
 import { deviceId, deviceName, confirmAction, deleteGroup, loadAccountsAndDevices, loadGroups, messageOf, saveConfig, saveGroup, state, toggleManaged, notify } from '../../store';
-import type { DeviceGroup, DeviceMember, SelectOption } from '../../types';
+import type { DeviceGroup, DeviceMember } from '../../types';
 
 const authTab = ref<'qrcode' | 'password' | 'token'>('qrcode');
-const serverChoice = ref(state.config.server_host || '');
-const customHost = ref('');
 const username = ref('');
 const password = ref('');
 const tokenUserId = ref('');
@@ -40,11 +38,6 @@ let qrTimer: ReturnType<typeof setTimeout> | null = null;
 // 避免用户连点"获取二维码"时旧轮询链劫持新一轮（旧链 resolved 后用旧 account_id 重排）。
 let qrGen = 0;
 
-const hostOptions = computed<SelectOption[]>(() => [
-  ...(Array.isArray(state.config.suggested_addresses) ? state.config.suggested_addresses : []).map((value) => ({ value, label: value })),
-  { value: '__custom__', label: '自定义地址' },
-]);
-const isCustomHost = computed(() => serverChoice.value === '__custom__');
 const managed = computed(() => state.devices.flatMap((account) => account.devices.filter((device) => device.managed).map((device) => ({ accountId: account.account_id, device }))));
 const accountStatuses = computed(() => state.accounts);
 function isDeviceOnline(device: { online?: boolean; presence?: string }): boolean { return device.online === true || device.presence === 'online'; }
@@ -56,9 +49,6 @@ onMounted(() => {
     state.guideScroll = '';
     setTimeout(() => document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 150);
   }
-  const suggested = Array.isArray(state.config.suggested_addresses) ? state.config.suggested_addresses : [];
-  serverChoice.value = suggested.includes(state.config.server_host) ? state.config.server_host : (state.config.server_host ? '__custom__' : '');
-  customHost.value = state.config.server_host;
   void Promise.all([loadAccountsAndDevices(), loadGroups()]);
 });
 watch(groupEditor, (open) => { navigation.editorOpen = open; });
@@ -68,39 +58,6 @@ onUnmounted(() => {
   stopQrPolling();
 });
 
-// 自动保存：下拉选择立即保存；自定义地址在输入框离开或回车时保存。
-async function saveServerHost() {
-  const host = (isCustomHost.value ? customHost.value : serverChoice.value).trim();
-  if (!host || host === state.config.server_host) return;
-  if (!/^https?:\/\//i.test(host)) { notify('服务器地址需以 http:// 或 https:// 开头', 'warning'); return; }
-  await saveConfig({ server_host: host });
-  state.config.server_host_status = host.includes('localhost') || host.includes('127.0.0.1') ? 'loopback' : 'ok';
-}
-async function autoFill() {
-  const origin = window.location.origin || `${window.location.protocol}//${window.location.host}`;
-  console.log('[autoFill] browser origin:', origin);
-  if (!origin || origin === 'null') {
-    console.warn('[autoFill] cannot detect browser origin');
-    notify('未检测到浏览器地址', 'warning');
-    return;
-  }
-  // 如果 origin 不在下拉列表的可选项中，切到自定义地址
-  const suggested = Array.isArray(state.config.suggested_addresses) ? state.config.suggested_addresses : [];
-  console.log('[autoFill] suggested addresses:', suggested);
-  if (suggested.includes(origin)) {
-    serverChoice.value = origin;
-  } else {
-    serverChoice.value = '__custom__';
-  }
-  customHost.value = origin;
-  void saveServerHost().catch(() => { });
-  const isLoopback = origin.includes('localhost') || origin.includes('127.0.0.1') || origin.includes('::1') || origin.includes('[::1]');
-  if (isLoopback) {
-    notify('已填入浏览器地址，但 localhost/127.0.0.1 仅限本机调试，音箱无法访问', 'warning');
-  } else {
-    notify('已填入浏览器地址', 'info');
-  }
-}
 async function submitPassword() {
   if (!username.value.trim() || !password.value) { notify('请填写用户名和密码', 'warning'); return; }
   loginBusy.value = true;
@@ -217,29 +174,33 @@ const defaultsMissingFromDevices = computed(() => {
 function isMusicApiEnabled(hardware: string): boolean {
   const disabled = state.config.music_api_model_disabled || [];
   if (disabled.includes(hardware)) return false;
+  if ((state.config.music_api_model_enabled || []).includes(hardware)) return true;
   return (state.config.music_api_model_defaults || []).includes(hardware);
 }
 async function toggleMusicApi(hardware: string, enabled: boolean): Promise<void> {
   const defaults = state.config.music_api_model_defaults || [];
-  const current = new Set(state.config.music_api_model_disabled || []);
+  const disabled = new Set(state.config.music_api_model_disabled || []);
+  const enabledModels = new Set(state.config.music_api_model_enabled || []);
   if (enabled) {
-    current.delete(hardware);
-  } else if (defaults.includes(hardware)) {
-    // 默认启用的型号才需要显式禁用；不在默认里的型号本就不走 Music API，不用记录。
-    current.add(hardware);
+    disabled.delete(hardware);
+    // 默认已启用的型号无需记录；不在默认清单里的新型号靠显式启用清单生效。
+    if (defaults.includes(hardware)) enabledModels.delete(hardware);
+    else enabledModels.add(hardware);
+  } else {
+    enabledModels.delete(hardware);
+    // 默认启用的型号要显式禁用；非默认型号本就不走 Music API，清空记录即可。
+    if (defaults.includes(hardware)) disabled.add(hardware);
+    else disabled.delete(hardware);
   }
-  await saveConfig({ music_api_model_disabled: Array.from(current) });
+  await saveConfig({
+    music_api_model_disabled: Array.from(disabled),
+    music_api_model_enabled: Array.from(enabledModels),
+  });
 }
 </script>
 
 <template>
-  <SectionCard title="服务器配置" icon="dns" description="音箱必须能访问这里填写的地址；localhost 和 127.0.0.1 只适合浏览器本机调试。">
-    <div class="form-body">
-      <div class="field"><label class="field-label">服务器地址</label><SlSelect :model-value="serverChoice" :options="hostOptions" placeholder="选择服务器地址" allow-empty aria-label="服务器地址" @update:model-value="serverChoice = $event; if ($event !== '__custom__') void saveServerHost().catch(() => {})" /><SlInput v-if="isCustomHost" v-model="customHost" style="margin-top:8px" placeholder="例如 http://192.168.1.100:58091" aria-label="自定义服务器地址" @change="saveServerHost().catch(() => {})" @submit="saveServerHost().catch(() => {})" /></div>
-      <div v-if="state.config.server_host_status !== 'ok'" class="field-help">{{ state.config.server_host_status === 'loopback' ? '当前地址为本地回环地址，音箱无法访问。' : '尚未配置可用地址。' }}</div>
-      <div class="field-actions"><SlButton variant="text" label="填入当前浏览器地址" icon="auto_fix_high" @click="autoFill" /></div>
-    </div>
-  </SectionCard>
+  <PortSettings />
 
   <SectionCard id="miot-add-account" title="添加账号" icon="person_add" description="支持扫码、账号密码和手动 Token 三种登录方式。">
     <div class="tab-strip"><button :class="{ active: authTab === 'qrcode' }" @click="authTab = 'qrcode'">扫码登录</button><button :class="{ active: authTab === 'password' }" @click="authTab = 'password'">账号密码</button><button :class="{ active: authTab === 'token' }" @click="authTab = 'token'">手动 Token</button></div>
@@ -267,18 +228,20 @@ async function toggleMusicApi(hardware: string, enabled: boolean): Promise<void>
   <SlDisclosure title="高级设备兼容" icon="speaker" description="按设备型号调整 Music API 与指示灯行为。">
     <div class="form-body">
       <label class="field-label">按型号选择 Music API 播放</label>
-      <p class="field-help">勾选使用 Music API，取消勾选使用直链播放。部分型号需要 Music API 才能正常发声，兼容性取决于设备固件。</p>
-      <p class="field-help">遇到歌尾复播或切歌异常时，可尝试取消勾选；若取消后无声，请重新勾选。</p>
+      <p class="field-help">勾选使用 Music API，取消勾选使用直链播放。部分型号（含 Xiaomi Sound 2 Pro / OH1P）需要 Music API 才能正常发声，兼容性取决于设备固件。</p>
+      <p class="field-help">所有已识别型号均可切换，包括不在默认清单里的新型号，无需等待插件更新；遇到歌尾复播或切歌异常可取消勾选，若取消后无声请重新勾选。</p>
       <p class="field-help">勾选后立即保存，下次下发歌曲时生效，当前播放不会立即切换；同一型号的所有设备共用此设置。</p>
       <p v-if="!musicApiModelRows.length" class="field-help">尚未识别到任何设备型号，登录并开启设备管理后会出现在这里。</p>
       <div v-for="row in musicApiModelRows" :key="row.hardware" class="device-check-row">
-        <SlCheckbox :model-value="isMusicApiEnabled(row.hardware)" :disabled="!row.inDefaults" :aria-label="`使用 Music API 播放 ${row.hardware}`" @update:model-value="toggleMusicApi(row.hardware, $event)" />
+        <SlCheckbox :model-value="isMusicApiEnabled(row.hardware)" :aria-label="`使用 Music API 播放 ${row.hardware}`" @update:model-value="toggleMusicApi(row.hardware, $event)" />
         <div class="device-check-copy">
           <strong>{{ row.hardware }}</strong>
           <small>{{ row.deviceName }}</small>
           <small>当前设置：{{ isMusicApiEnabled(row.hardware) ? 'Music API' : '直链播放' }}</small>
         </div>
-        <span v-if="row.inDefaults" class="chip chip-success">默认</span>
+        <span v-if="row.inDefaults && isMusicApiEnabled(row.hardware)" class="chip chip-success">默认</span>
+        <span v-else-if="isMusicApiEnabled(row.hardware)" class="chip chip-success">手动开启</span>
+        <span v-else-if="row.inDefaults" class="chip chip-warning">手动关闭</span>
       </div>
       <p v-if="defaultsMissingFromDevices.length" class="field-help">
         默认清单中未在当前账号出现的型号：

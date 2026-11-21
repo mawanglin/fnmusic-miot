@@ -7,7 +7,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
-import { nativeFetch } from '../host/fetch.mjs';
+import { gatewayFetch } from '../host/gateway-fetch.mjs';
 
 export const AUTHX_PREFIX = 'NDzZTVxnRKP8Z0jXg1VAMonaG8akvh';
 export const AUTHX_KEY = '6D5602D4-A342-4799-A0F0-BB795E7167D0';
@@ -122,35 +122,85 @@ class FnMusicError extends Error {
 // the host supplies a live `music-token` session read from music.db instead.
 // Password login below remains as a fallback for accounts that do have one.
 // 「连不上」类错误：端口不对 / 服务没起 / 地址变了。undici 统一抛 TypeError('fetch failed')，
-// 真正原因在 err.cause.code。只有这类错误才触发地址自动恢复；HTTP 4xx/5xx 不算。
+// 真正原因在 err.cause.code。只有这类错误才触发运行中的地址恢复；HTTP 4xx/5xx 不算。
 const CONN_ERRORS = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT']);
 function isConnectError(err) {
   const code = err?.cause?.code || err?.code || '';
   return CONN_ERRORS.has(code) || (err?.name === 'TypeError' && /fetch failed/i.test(String(err?.message)));
 }
 
-// recoverBaseUrl(failedBase) -> Promise<string|null>：由宿主提供，重新探测飞牛音乐的真实地址。
-// 返回与 failedBase 不同的新地址即表示「已找到」，客户端换用并重试一次。
-export function createFnMusicClient({ baseUrl, username, password, tokenProvider = null, log = console, recoverBaseUrl = null }) {
+export function createFnMusicClient({
+  baseUrl, username, password, tokenProvider = null, log = console,
+  // fork：运行中（已登录后）连接失败时由宿主重新找地址（host/gateway-settings.mjs，
+  // 手动设置的地址不会被改）。上游的 discoverGateway 只在登录前的基址探测失败时触发。
+  recoverBaseUrl = null,
+  // 宿主注入的通用网关发现：仅当现有基址探测失败时调用，能通的用户零开销。
+  // 见 host/gateway.mjs（不依赖任何端口白名单，适用于任意自定义网关端口）。
+  discoverGateway = null, onGatewayResolved = null,
+}) {
   let urlBase = String(baseUrl || 'http://127.0.0.1:5666').replace(/\/$/, '');
   let token = null;
   let useAuthx = true;
   let normalized = false;
+  let lastNormAttempt = 0;
   const deviceId = randomBytes(16).toString('hex');
 
-  // 所有发往飞牛网关的请求都走它：连接失败时让宿主重新探测地址，换了地址就重试一次。
-  async function gfetch(relative, init) {
+  // 网关请求统一走 gatewayFetch：内网 HTTPS 自签证书定向放行，并自动吸收
+  // 「强制 HTTPS」的 301。命中升级时立刻把最终 origin 固化为 urlBase，
+  // 同时通知宿主写回 .env，后续请求不再经过一次跳转。
+  // 公网请求（含小米云）仍走严格证书校验，不受影响。
+  const gatewayOpts = {
+    onUpgrade: async (origin) => {
+      if (!origin || origin === urlBase) return;
+      const previous = urlBase;
+      urlBase = origin;
+      let port = null;
+      try { port = Number(new URL(origin).port) || null; } catch { /* 无端口 */ }
+      log.info?.(`[fnmusic] gateway base upgraded ${previous} -> ${origin} (force-https redirect)`);
+      try {
+        await onGatewayResolved?.({ ok: true, baseUrl: origin, port, source: 'https-redirect' });
+      } catch (err) {
+        log.warn?.(`[fnmusic] persist upgraded base failed: ${err.message}`);
+      }
+    },
+  };
+  const gwFetch = (url, init) => gatewayFetch(url, init, gatewayOpts);
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // 网络层瞬时失败（fetch failed / ECONNREFUSED / ENETUNREACH…）退避重试。
+  // 只覆盖「请求没发出去或没收到响应」的失败——HTTP 状态错误会正常返回
+  // Response 对象，不会进 catch。典型场景：miot 服务随安装/开机重启时，
+  // 飞牛音乐网关链路晚几百毫秒才就绪，首波请求会整体 fetch failed。
+  async function fetchRetry(run, { attempts = 3, baseDelayMs = 400 } = {}) {
+    let lastErr;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        return await run();
+      } catch (err) {
+        lastErr = err;
+        if (i < attempts - 1) {
+          log.warn?.(`[fnmusic] fetch retry ${i + 1}/${attempts - 1}: ${err.message}`);
+          await sleep(baseDelayMs * (i + 1));
+        }
+      }
+    }
+    throw lastErr;
+  }
+
+  // fork：fetchRetry 用尽仍是「连不上」时，请宿主恢复地址，换了地址就再试一次。
+  // run() 每次都重新读取 urlBase，所以切换后直接重跑即可。
+  async function gwRetry(run, opts) {
     try {
-      return await nativeFetch(urlBase + relative, init);
+      return await fetchRetry(run, opts);
     } catch (err) {
       if (!recoverBaseUrl || !isConnectError(err)) throw err;
       const failed = urlBase;
       const next = await recoverBaseUrl(failed).catch(() => null);
       if (!next || next === failed) throw err;
       log.warn?.(`[fnmusic] ${failed} 连不上，已自动切换到 ${next}`);
-      urlBase = next;
-      normalized = false;
-      return nativeFetch(urlBase + relative, init);
+      urlBase = String(next).replace(/\/$/, '');
+      return run();
     }
   }
 
@@ -177,23 +227,71 @@ export function createFnMusicClient({ baseUrl, username, password, tokenProvider
 
   async function normalizeBaseUrl() {
     if (normalized) return;
-    normalized = true;
+    const now = Date.now();
+    if (now - lastNormAttempt < 15_000) return; // 失败后 15s 内不重复探测
+    lastNormAttempt = now;
+    // 老版本 .env 把 FNMUSIC_BASE_URL 写成 LAN IP（本机访问自己的网络
+    // 地址要绕经网络栈，网络未就绪时报 Errno 101）。回环地址永远先于
+    // 网络就绪，探测可用就自动迁移；不可用（网关只听 LAN）则保持原值。
     try {
-      const r = await gfetch(API_BASE + '/initialization/state', { redirect: 'follow' });
-      const final = new URL(r.url);
-      const origin = final.origin;
+      const u = new URL(urlBase);
+      const host = u.hostname.toLowerCase();
+      const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+      if (!isLoopback && u.port) {
+        const loopback = `${u.protocol}//127.0.0.1:${u.port}`;
+        const probe = await fetchRetry(
+          () => gwFetch(loopback + API_BASE + '/initialization/state'),
+          { attempts: 2 },
+        );
+        // 若回环探测本身就撞上强制 HTTPS 的 301，采纳最终 origin，
+        // 不要再把基址写回 http 让后续请求重复跳转。
+        const settled = probe.gatewayBase || loopback;
+        log.info?.(`[fnmusic] prefer loopback ${urlBase} -> ${settled}`);
+        urlBase = settled;
+      }
+    } catch (err) {
+      log.warn?.(`[fnmusic] loopback probe failed, keep ${urlBase}: ${err.message}`);
+    }
+    try {
+      const r = await fetchRetry(
+        () => gwFetch(urlBase + API_BASE + '/initialization/state'),
+      );
+      // gatewayFetch 已吸收网关 301 并通过 onUpgrade 固化 urlBase；这里保留
+      // 兜底，兼容其它来源的最终地址变化。
+      let origin = r.gatewayBase;
+      if (!origin) { try { origin = new URL(r.url).origin; } catch { origin = null; } }
       if (origin && origin !== urlBase) {
         log.warn?.(`[fnmusic] redirect ${urlBase} -> ${origin}`);
         urlBase = origin;
       }
+      normalized = true; // 探测成功才置位；失败保持 false，下次调用重试
     } catch (err) {
       log.warn?.(`[fnmusic] base url probe failed: ${err.message}`);
+      // 基址连不上（自定义网关端口、只绑 LAN 地址、或 .env 里遗留的错误值）
+      // 时交给宿主做通用发现：配置端口 / 本机 LISTEN 端口 × 回环与所有 LAN IP
+      // 逐个用飞牛特征端点验证，任意端口都能命中，不写死 6688/5666/51666。
+      if (discoverGateway) {
+        try {
+          const found = await discoverGateway({ current: urlBase, reason: err.message });
+          if (found?.ok && found.baseUrl) {
+            const previous = urlBase;
+            urlBase = found.baseUrl;
+            normalized = true;
+            log.info?.(`[fnmusic] gateway switched ${previous} -> ${urlBase} (${found.source})`);
+            await onGatewayResolved?.(found);
+          }
+        } catch (discoverErr) {
+          log.warn?.(`[fnmusic] gateway discovery error: ${discoverErr.message}`);
+        }
+      }
     }
   }
 
   async function login(force = false) {
     if (token && !force) return token;
+    await normalizeBaseUrl();
     if (tokenProvider) {
+      const before = urlBase;
       try {
         const supplied = await tokenProvider(force);
         if (supplied) {
@@ -203,15 +301,28 @@ export function createFnMusicClient({ baseUrl, username, password, tokenProvider
       } catch (err) {
         log.warn?.(`[fnmusic] token provider: ${err.message}`);
       }
+      // token 解析失败常见于网络未就绪；此时 normalizeBaseUrl 可能刚把
+      // 基址从 LAN IP 迁到回环，换链路再试一次。
+      await normalizeBaseUrl();
+      if (urlBase !== before) {
+        try {
+          const supplied = await tokenProvider(force);
+          if (supplied) {
+            token = supplied;
+            return token;
+          }
+        } catch (err) {
+          log.warn?.(`[fnmusic] token provider retry: ${err.message}`);
+        }
+      }
     }
-    await normalizeBaseUrl();
     const path = '/user/password-login';
     const body = JSON.stringify({ username, password: sha256Hex(password), deviceId });
     let lastError = '';
     for (const mode of [useAuthx, !useAuthx]) {
       const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
       if (mode) headers.authx = signAuthx('POST', path, null, Buffer.from(body));
-      const r = await gfetch(API_BASE + path, { method: 'POST', headers, body, redirect: 'manual' });
+      const r = await fetchRetry(() => gwFetch(urlBase + API_BASE + path, { method: 'POST', headers, body, redirect: 'manual' }), { attempts: 2 });
       let payload;
       try { payload = await r.json(); } catch { lastError = `HTTP ${r.status}`; continue; }
       if (payload?.code === 0) {
@@ -238,9 +349,9 @@ export function createFnMusicClient({ baseUrl, username, password, tokenProvider
     const body = jsonBody == null ? '' : JSON.stringify(jsonBody);
     const headers = apiHeaders(method, path, query, Buffer.from(body));
     if (jsonBody != null) headers['Content-Type'] = 'application/json';
-    const r = await gfetch(API_BASE + path + encodeQuery(query), {
+    const r = await gwRetry(() => gwFetch(urlBase + API_BASE + path + encodeQuery(query), {
       method, headers, body: body || undefined, redirect: 'manual',
-    });
+    }));
     if ((r.status === 401 || r.status === 403) && !retried) {
       await login(true);
       return apiCall(method, path, query, jsonBody, true);
@@ -283,14 +394,16 @@ export function createFnMusicClient({ baseUrl, username, password, tokenProvider
       ...(rangeHeader ? { Range: rangeHeader } : {}),
     };
     for (let hop = 0; hop <= 5; hop++) {
-      let r;
-      if (hop === 0) {
-        // 第一跳发往飞牛网关本身，可能需要地址恢复；之后的跳转是网关给的 Location，不动。
-        r = await gfetch(current.slice(urlBase.length), { method: 'GET', headers, redirect: 'manual' });
-        if (!current.startsWith(urlBase)) current = urlBase + current.slice(current.indexOf(API_BASE));
-      } else {
-        r = await nativeFetch(current, { method: 'GET', headers, redirect: 'manual' });
-      }
+      // 第一跳发往飞牛网关本身，可能需要地址恢复（用最新 urlBase 重建）；之后的跳转是网关给的 Location，不动。
+      const r = hop === 0
+        ? await gwRetry(() => {
+          current = urlBase + API_BASE + path + encodeQuery(query);
+          return gwFetch(current, { method: 'GET', headers, redirect: 'manual' });
+        }, { attempts: 2 })
+        : await fetchRetry(
+          () => gwFetch(current, { method: 'GET', headers, redirect: 'manual' }),
+          { attempts: 2 },
+        );
       if (r.status >= 300 && r.status < 400) {
         const loc = r.headers.get('location');
         if (!loc) throw new FnMusicError('302 without Location');
@@ -314,14 +427,18 @@ export function createFnMusicClient({ baseUrl, username, password, tokenProvider
     throw new FnMusicError('too many redirects');
   }
 
+  // 启动即做一次基址探测/回环迁移，不等首次登录失败才触发。
+  void normalizeBaseUrl().catch(() => { /* 已在内部记日志 */ });
+
   return {
     get baseUrl() { return urlBase; },
-    /** 运行时换地址（设置页保存 / 自动恢复）。令牌与探测缓存一并作废。 */
+    /** fork：运行时换地址（设置页保存 / 自动恢复）。令牌与探测状态一并作废。 */
     setBaseUrl(next) {
       const clean = String(next || '').replace(/\/$/, '');
       if (!clean || clean === urlBase) return;
       urlBase = clean;
       normalized = false;
+      lastNormAttempt = 0;
       token = null;
     },
     get loggedIn() { return !!token; },
@@ -357,7 +474,7 @@ export function createFnMusicClient({ baseUrl, username, password, tokenProvider
     removePlaylistTracks: (id, guids) => apiCall('POST', '/playlist/remove-track', {}, { playlistId: id, trackGUIDs: guids }),
     createPlaylist: (name) => apiCall('POST', '/playlist/create', {}, { name }),
     deletePlaylist: (id) => apiCall('POST', '/playlist/delete', {}, { playlistId: id }),
-    // 官方前端：I.lyric.list({ trackGUID })；传 guid 会返回 code=100002 invalid arguments。
+    // fork：官方前端是 I.lyric.list({ trackGUID })；传 guid 会返回 code=100002 invalid arguments。
     getLyric: (guid) => apiCall('GET', '/lyric/list', { trackGUID: guid }),
     getCover: (coverId) => apiCall('GET', '/static/cover', { coverId }),
   };

@@ -15,12 +15,15 @@ import { installHostFetch } from './fetch.mjs';
 import { createStorage } from './storage.mjs';
 import { installSongloft } from './songloft.mjs';
 import { startServer } from './server.mjs';
+import { createDiagnostics } from './diagnostics.mjs';
+import { createPorts } from './ports.mjs';
+import { createGatewayDiscovery } from './gateway.mjs';
 import { createFnMusicClient } from '../adapter/fnmusic.mjs';
 import { createMusicAdapter } from '../adapter/songs.mjs';
 import { createStreamHandler, createCoverHandler, createLyricHandler } from '../adapter/stream.mjs';
 import { createCompatHandler } from '../adapter/compat.mjs';
 import { createSpectrumHandler } from '../adapter/spectrum.mjs';
-import { createGatewaySettings, createGatewayManager } from './gateway.mjs';
+import { createGatewaySettings, createGatewayManager } from './gateway-settings.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const execFileAsync = promisify(execFile);
@@ -67,26 +70,33 @@ function loadOrCreateToken() {
 // Address the speaker must use to fetch /api/v1/songs/:id/play. 127.0.0.1
 // would make the speaker call itself, so derive from the NAS LAN IP.
 const nasIp = process.env.FNMUSIC_NAS_IP || '';
-const defaultServerHost = nasIp ? `http://${nasIp}:8775` : '';
+// 端口以 .env 为唯一数据源：MIOT_PORT 是监听端口，MIOT_PUBLIC_PORT 是音箱
+// 回访用的发布端口（自定义端口时由安装脚本一并对齐，不再有 8775 硬编码）。
+const listenPort = Number(process.env.MIOT_PORT || 8775);
+const publicPort = Number(process.env.MIOT_PUBLIC_PORT || listenPort);
+const defaultServerHost = nasIp ? `http://${nasIp}:${publicPort}` : '';
 
 const cfg = {
   host: process.env.MIOT_HOST || '0.0.0.0',
-  port: Number(process.env.MIOT_PORT || 8006),
-  // 宿主侧发布端口（docker-compose 的 "0.0.0.0:8775:8006"），管理台用它拼音箱地址。
-  publicPort: Number(process.env.MIOT_PUBLIC_PORT || 8775),
+  port: listenPort,
+  publicPort,
   dataDir,
   staticDir: path.resolve(process.env.MIOT_STATIC_DIR || path.join(ROOT, 'static')),
   distFile: path.resolve(process.env.MIOT_DIST || path.join(ROOT, 'bundle/main.js')),
   token: loadOrCreateToken(),
-  // 8775 is published on 0.0.0.0 for the speaker; auth must therefore be ON.
+  // The control port is published on 0.0.0.0 for the speaker; auth must be ON.
   requireAuth: !/^(0|false|no|off)$/i.test(process.env.MIOT_REQUIRE_AUTH || 'true'),
   serverHost: (process.env.MIOT_SERVER_HOST || defaultServerHost).replace(/\/$/, ''),
   forceServerHost: /^(1|true|yes|on)$/i.test(process.env.MIOT_SERVER_HOST_FORCE || ''),
-  // FeiNiu Music gateway = fnOS 的 HTTP 网关端口，因机器而异（常见 5666）。
-  // 这里只是「初始值」：用户在设置页手动保存的地址优先（见 host/gateway.mjs），
-  // 连不上时运行时会自动重新探测，不再依赖这里写对。
+  // FeiNiu Music gateway. 端口因 NAS 而异（6688 / 5666 / 51666 / 任意自定义），
+  // 所以这里只是「首次启动的初始猜测」：FNMUSIC_BASE_URL > FNMUSIC_GATEWAY_PORT
+  // > 6688。真正兜底在 host/gateway.mjs —— 现有基址探测失败时会按配置 +
+  // 本机 LISTEN 端口 × 回环/所有 LAN IP 自动发现并写回 .env。
+  // 默认走回环可避开「服务已起、网络未就绪」时访问自身 LAN IP 的 Errno 101；
+  // 网关只绑 LAN 地址时由发现逻辑换成 LAN IP。
+  // fork：用户在设置页手动保存的地址最优先（host/gateway-settings.mjs），自动发现不会覆盖它。
   fnBaseUrl: process.env.FNMUSIC_BASE_URL
-    || (nasIp ? `http://${nasIp}:${process.env.FNMUSIC_GATEWAY_PORT || '6688'}` : 'http://127.0.0.1:6688'),
+    || `http://127.0.0.1:${process.env.FNMUSIC_GATEWAY_PORT || '6688'}`,
   fnUsername: process.env.FNMUSIC_USERNAME || '',
   fnPassword: process.env.FNMUSIC_PASSWORD || '',
   // Read-only bind mount of trim.music/db (see docker-compose.yml). Used by
@@ -97,6 +107,8 @@ const cfg = {
   ffmpeg: process.env.FFMPEG_BIN || '/usr/bin/ffmpeg',
   ffprobe: process.env.FFPROBE_BIN || '/usr/bin/ffprobe',
   maxTranscodes: Number(process.env.MIOT_MAX_TRANSCODES || 2),
+  // 诊断信息用：仓库根（miot-service 的上一级），VERSION 在那里
+  repoRoot: path.dirname(ROOT),
 };
 
 const log = {
@@ -111,6 +123,8 @@ const storage = createStorage(path.join(cfg.dataDir, 'storage.json'), log);
 // ConfigManager merges defaults, so writing just server_host is enough. When
 // importing Songloft's old storage.json the stale host usually still points at
 // the Songloft port; MIOT_SERVER_HOST_FORCE=true fixes that on first boot.
+// 用户在 .env 里自定义端口后，自动生成的 http://<LAN IP>:<端口> 形式的地址
+// 会跟随新端口；手填的域名 / 反向代理地址原样保留（与安装脚本的策略一致）。
 async function ensureServerHost() {
   if (!cfg.serverHost) return;
   let stored = {};
@@ -121,8 +135,20 @@ async function ensureServerHost() {
   if (!stored.server_host || cfg.forceServerHost) {
     stored.server_host = cfg.serverHost;
     await storage.set('config', JSON.stringify(stored));
-    log.info(`server_host=${cfg.serverHost}`);
+    log.info(`server_host=${cfg.serverHost} (init/force)`);
+    return;
   }
+  try {
+    const cur = new URL(String(stored.server_host));
+    const want = new URL(cfg.serverHost);
+    const isGenerated = cur.protocol === 'http:' && cur.hostname === want.hostname
+      && (cur.pathname === '/' || cur.pathname === '') && !cur.username && !cur.password;
+    if (isGenerated && cur.port !== want.port) {
+      log.warn(`server_host 端口 ${cur.port || '(默认)'} → ${want.port}（跟随 MIOT_PORT 变更）`);
+      stored.server_host = cfg.serverHost;
+      await storage.set('config', JSON.stringify(stored));
+    }
+  } catch { /* 非 URL 形式，保留用户配置 */ }
 }
 await ensureServerHost();
 
@@ -132,6 +158,8 @@ await ensureServerHost();
 async function resolveFnToken(force) {
   if (!fs.existsSync(cfg.tokenScript)) return null;
   const args = [cfg.tokenScript, '--db', cfg.musicDbPath,
+    // 用 fn.baseUrl（client 可能在启动探测后迁移到回环）而不是静态配置，
+    // 保持 token 解析与 API 调用走同一条链路。
     '--base', fn.baseUrl, '--cache', cfg.tokenCache];
   if (force) args.push('--force');
   try {
@@ -146,7 +174,9 @@ async function resolveFnToken(force) {
   }
 }
 
-// 飞牛网关地址：用户手动设置 > 安装时/环境变量；运行中连不上会自动重新探测。
+// 飞牛网关地址：用户手动设置（设置 → 飞牛音乐，fork）> 安装时 / 环境变量。
+// 自动发现用上游引擎（discovery）：登录前基址探测失败时触发；运行中连不上时由 gateway.recover 触发。
+const discovery = createGatewayDiscovery({ cfg, log });
 const gwSettings = createGatewaySettings(cfg.dataDir);
 const gwLoaded = gwSettings.load();
 let onGatewayChanged = () => {};
@@ -154,6 +184,7 @@ const gateway = createGatewayManager({
   settings: gwSettings,
   envBaseUrl: cfg.fnBaseUrl,
   log,
+  discovery,
   onChanged: () => onGatewayChanged(),
 });
 
@@ -164,6 +195,9 @@ const fn = createFnMusicClient({
   password: cfg.fnPassword,
   tokenProvider: resolveFnToken,
   log,
+  // 手动模式下不做自动发现，用户填的地址连不上也只如实报告（设置页 / 状态接口）。
+  discoverGateway: (opts) => (gateway.mode === 'manual' ? Promise.resolve({ ok: false, tried: 0 }) : discovery.discover(opts)),
+  onGatewayResolved: (found) => (gateway.mode === 'manual' ? undefined : discovery.persist(found)),
 });
 gateway.attach(fn);
 const music = createMusicAdapter({ fn, storage, log, cfg });
@@ -189,7 +223,10 @@ if (typeof globalThis.onInit !== 'function') {
 }
 await globalThis.onInit();
 
-const server = await startServer({ cfg, streamHandler, coverHandler, lyricHandler, spectrumHandler, compat, gateway, log });
+const diagnostics = createDiagnostics({ cfg, storage, log, gateway: discovery });
+await diagnostics.initFromConfig();
+const ports = createPorts({ cfg, log });
+const server = await startServer({ cfg, streamHandler, coverHandler, lyricHandler, spectrumHandler, compat, gateway, log, diagnostics, ports });
 
 // 启动即校验一次飞牛地址；连不上且是自动模式时，这里就会触发探测与切换。
 void gateway.status({ fresh: true }).then((s) => {

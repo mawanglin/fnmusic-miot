@@ -22,6 +22,7 @@ export interface AIConfig {
 
 export interface MiotConfig {
   server_host: string;
+  control_port: number;
   server_host_status: 'empty' | 'loopback' | 'ok';
   suggested_addresses: string[];
   conversation_monitor_enabled: boolean;
@@ -46,6 +47,7 @@ export interface MiotConfig {
   external_search_no_import: boolean;
   search_priority: 'parallel' | 'local_first' | 'external_first';
   music_api_model_disabled: string[];
+  music_api_model_enabled: string[];
   music_api_model_defaults: string[];
   indicator_light_enabled: boolean;
   interrupt_tts_hint_enabled: boolean;
