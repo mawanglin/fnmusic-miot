@@ -1,11 +1,15 @@
 #!/bin/bash
 # 安装前检查：随包 Node.js / Python 自检（文件落盘前跳过）、飞牛音乐曲库目录。
 # fnmusic-ext 已降为可选增强，这里只记录其状态、不阻断安装。
+# 飞牛音乐会话：读取飞牛音乐数据库（fork，需 root），或由用户在设置页账密授权。
 # install_callback 会再校验一遍并给出更详细的错误。
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SELF_DIR}/_common"
+
+# 端口预检按持久 .env 判断，先把老版本 repo/.env 迁过来。
+fnmusic_miot_prepare_env_file
 
 # Node.js / Python / ffmpeg 已随包附带（<appdir>/opt），只做自检，不再要求应用中心安装。
 NODE_BIN="$(fnmusic_miot_find_node)"

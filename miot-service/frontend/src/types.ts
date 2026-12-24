@@ -38,13 +38,11 @@ export interface MiotConfig {
   volume_normalize: boolean;
   song_transition_offset: number;
   max_song_index: number;
-  external_search_enabled: boolean;
-  external_search_url: string;
-  external_search_token: string;
-  external_search_sources: SearchSource[];
-  external_search_playlist_id: string;
-  external_search_timeout: number;
-  external_search_no_import: boolean;
+  fnmusic_local_search_enabled: boolean;
+  fnmusic_online_search_enabled: boolean;
+  fnmusic_local_search_limit: number;
+  fnmusic_online_search_limit: number;
+  fnmusic_playlist_search_limit: number;
   search_priority: 'parallel' | 'local_first' | 'external_first';
   music_api_model_disabled: string[];
   music_api_model_enabled: string[];
@@ -60,33 +58,13 @@ export interface MiotConfig {
   smart_resume_timeout: number;
   hourly_chime_resume_enabled: boolean;
   default_cover_id: string | number;
+  default_cover_url: string;
   touchscreen_lyrics_enabled: boolean;
   /** 播放栏 / 播放页频谱动画，默认关闭 */
   spectrum_enabled: boolean;
   /** 频谱配色，默认彩虹 */
   spectrum_style: 'rainbow' | 'ocean' | 'sunset' | 'aurora' | 'neon' | 'theme';
   ai_config: AIConfig;
-}
-
-export interface SearchSource {
-  id: string;
-  name: string;
-  url: string;
-  token: string;
-  enabled: boolean;
-}
-
-export interface SearchProvider {
-  id?: string;
-  entry_path?: string;
-  entryPath?: string;
-  name: string;
-  url?: string;
-  installed?: boolean;
-  active?: boolean;
-  search_path?: string;
-  searchPath?: string;
-  icon?: string;
 }
 
 export interface Account {
@@ -151,6 +129,8 @@ export interface Song {
   duration?: number;
   cover_url?: string;
   lyric_url?: string;
+  /** 在线音源（扩展注入），飞牛接口不支持删除 */
+  is_online?: boolean;
   is_live?: boolean;
 }
 
@@ -302,4 +282,9 @@ export interface SelectOption {
    * （`.playlist-select-item-name` 的 textContent），这里靠该字段还原。
    */
   searchText?: string;
+  /**
+   * 收起状态触发器上显示的短文本。缺省时用 label。
+   * 用于「对话测试」设备选择器：触发器只显示设备名，展开后仍显示「设备 · 账号」全名。
+   */
+  triggerLabel?: string;
 }

@@ -1,11 +1,12 @@
 // FeiNiu Music (trim.music) private API client -- JS port of
 // fnmusic-ext/xiaomusic-service/fnmusic_client.py.
 //
-// The authx signature is the key asset here: it is already fully reverse
-// engineered in the downstream fork, so the Node control layer does not need
-// to read music.db directly.
+// 令牌只来自用户在设置页用账密授权后写入的 tokenCache（/user/password-login），
+// 不读取任何第三方应用数据库里的登录令牌。
 
 import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import http from 'node:http';
 import { gatewayFetch } from '../host/gateway-fetch.mjs';
 
@@ -117,10 +118,6 @@ class FnMusicError extends Error {
   constructor(message, code, status) { super(message); this.code = code; this.status = status; }
 }
 
-// tokenProvider(force) -> Promise<string|null>. On fnOS installs where the
-// account is OAuth-created, /user/password-login is unusable (code 120001);
-// the host supplies a live `music-token` session read from music.db instead.
-// Password login below remains as a fallback for accounts that do have one.
 // 「连不上」类错误：端口不对 / 服务没起 / 地址变了。undici 统一抛 TypeError('fetch failed')，
 // 真正原因在 err.cause.code。只有这类错误才触发运行中的地址恢复；HTTP 4xx/5xx 不算。
 const CONN_ERRORS = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT']);
@@ -129,6 +126,25 @@ function isConnectError(err) {
   return CONN_ERRORS.has(code) || (err?.name === 'TypeError' && /fetch failed/i.test(String(err?.message)));
 }
 
+// 飞牛网关未带会话时会对任意 /music/api/v1/* 兜底返回 200 + 登录页 HTML。
+// 只看 fetch 有没有抛错会把这种响应当成「基址可连通」，网关自动发现便永远
+// 不触发（表现为「最近一次自动发现: 未触发」+ 卡在错误地址上）。必须校验
+// content-type 含 json 且响应能解析出带 code 字段的对象，才算探测成功。
+async function isGatewayJson(r) {
+  const ct = String(r?.headers?.get?.('content-type') || '');
+  if (!/json/i.test(ct)) return false;
+  try {
+    const payload = await r.json();
+    return !!payload && typeof payload === 'object' && 'code' in payload;
+  } catch {
+    return false;
+  }
+}
+
+// 令牌来源（fork 两种都保留）：
+// 1. tokenProvider(force)：宿主从飞牛音乐 music.db 读取可用会话（需 root），升级后无需任何操作，
+//    OAuth 创建、没有密码的账号也能用；
+// 2. 设置页账密授权写入的 tokenCache（上游方式），以及 .env 预置账密。
 export function createFnMusicClient({
   baseUrl, username, password, tokenProvider = null, log = console,
   // fork：运行中（已登录后）连接失败时由宿主重新找地址（host/gateway-settings.mjs，
@@ -137,6 +153,9 @@ export function createFnMusicClient({
   // 宿主注入的通用网关发现：仅当现有基址探测失败时调用，能通的用户零开销。
   // 见 host/gateway.mjs（不依赖任何端口白名单，适用于任意自定义网关端口）。
   discoverGateway = null, onGatewayResolved = null,
+  // 令牌缓存文件路径。设置页「连接飞牛音乐」用账密换到 token 后写入这里，
+  // 之后 login() 启动时从这里恢复会话（应用自有的普通文本文件）。
+  tokenCache = null,
 }) {
   let urlBase = String(baseUrl || 'http://127.0.0.1:5666').replace(/\/$/, '');
   let token = null;
@@ -243,6 +262,11 @@ export function createFnMusicClient({
           () => gwFetch(loopback + API_BASE + '/initialization/state'),
           { attempts: 2 },
         );
+        // 登录页 HTML 也是 200，不能据此把基址迁到回环；否则真正带会话的
+        // 网关地址被换掉，后面全部落在兜底页上。
+        if (!(await isGatewayJson(probe))) {
+          throw new Error(`loopback probe non-JSON (HTTP ${probe.status}, content-type=${probe.headers.get('content-type') || '(none)'})`);
+        }
         // 若回环探测本身就撞上强制 HTTPS 的 301，采纳最终 origin，
         // 不要再把基址写回 http 让后续请求重复跳转。
         const settled = probe.gatewayBase || loopback;
@@ -256,6 +280,11 @@ export function createFnMusicClient({
       const r = await fetchRetry(
         () => gwFetch(urlBase + API_BASE + '/initialization/state'),
       );
+      // 200 + 登录页 HTML 不算可连通，必须落到 catch 里触发网关发现。
+      // 网关发现 probeBase 用同一套 content-type + JSON code 校验，保证一致。
+      if (!(await isGatewayJson(r))) {
+        throw new Error(`base probe non-JSON (HTTP ${r.status}, content-type=${r.headers.get('content-type') || '(none)'})`);
+      }
       // gatewayFetch 已吸收网关 301 并通过 onUpgrade 固化 urlBase；这里保留
       // 兜底，兼容其它来源的最终地址变化。
       let origin = r.gatewayBase;
@@ -290,41 +319,61 @@ export function createFnMusicClient({
   async function login(force = false) {
     if (token && !force) return token;
     await normalizeBaseUrl();
+    // fork：先问宿主要数据库里的会话（脚本自带缓存与探活，账密授权写入的缓存同样优先生效）。
     if (tokenProvider) {
-      const before = urlBase;
+      const provided = await tokenProvider(force);
+      if (provided) {
+        token = provided;
+        return token;
+      }
+    }
+    // 从应用自有缓存恢复会话（用户此前在设置页账密授权写入）。
+    // force=true 表示上次用的令牌被服务端拒了，此时跳过缓存走账密重登；
+    // 但密码不落盘，最终仍需用户去设置页重新授权。
+    if (!force && tokenCache && fs.existsSync(tokenCache)) {
       try {
-        const supplied = await tokenProvider(force);
-        if (supplied) {
-          token = supplied;
+        const cached = String(fs.readFileSync(tokenCache, 'utf8')).trim();
+        if (cached) {
+          token = cached;
           return token;
         }
       } catch (err) {
-        log.warn?.(`[fnmusic] token provider: ${err.message}`);
-      }
-      // token 解析失败常见于网络未就绪；此时 normalizeBaseUrl 可能刚把
-      // 基址从 LAN IP 迁到回环，换链路再试一次。
-      await normalizeBaseUrl();
-      if (urlBase !== before) {
-        try {
-          const supplied = await tokenProvider(force);
-          if (supplied) {
-            token = supplied;
-            return token;
-          }
-        } catch (err) {
-          log.warn?.(`[fnmusic] token provider retry: ${err.message}`);
-        }
+        log.warn?.(`[fnmusic] 读取令牌缓存失败：${err.message}`);
       }
     }
+    // .env 里预置了账密时可直接重登；否则引导用户在设置页授权。
+    if (username && password) {
+      try {
+        return await passwordLogin(username, password);
+      } catch (err) {
+        log.warn?.(`[fnmusic] 账密自动登录失败：${err.message}`);
+      }
+    }
+    if (tokenCache && fs.existsSync(tokenCache)) {
+      throw new FnMusicError('飞牛音乐令牌已失效，请在「设置 → 设备 → 连接飞牛音乐」重新连接');
+    }
+    throw new FnMusicError('飞牛音乐尚未授权，请在「设置 → 设备 → 连接飞牛音乐」输入账号密码');
+  }
+
+  // 账密直登，走官方 /user/password-login。login() 的
+  // fallback 与设置页「连接飞牛音乐」共用：成功时设置内部 token 与 useAuthx
+  // 并返回 token，失败抛 FnMusicError。授权入口传入用户当次填写的账密，
+  // 密码不落盘。
+  async function passwordLogin(user, pass) {
+    await normalizeBaseUrl();
     const path = '/user/password-login';
-    const body = JSON.stringify({ username, password: sha256Hex(password), deviceId });
+    const body = JSON.stringify({ username: user, password: sha256Hex(pass), deviceId });
     let lastError = '';
     for (const mode of [useAuthx, !useAuthx]) {
       const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
       if (mode) headers.authx = signAuthx('POST', path, null, Buffer.from(body));
       const r = await fetchRetry(() => gwFetch(urlBase + API_BASE + path, { method: 'POST', headers, body, redirect: 'manual' }), { attempts: 2 });
       let payload;
-      try { payload = await r.json(); } catch { lastError = `HTTP ${r.status}`; continue; }
+      let rawText = '';
+      try { rawText = await r.text(); payload = JSON.parse(rawText); } catch {
+        lastError = `HTTP ${r.status} content-type=${r.headers.get('content-type') || '(none)'} body=${rawText.slice(0, 80).replace(/\s+/g, ' ')}`;
+        continue;
+      }
       if (payload?.code === 0) {
         const t = pickToken(payload.data) || pickToken(payload);
         if (t) { token = t; useAuthx = mode; return token; }
@@ -334,6 +383,125 @@ export function createFnMusicClient({
       }
     }
     throw new FnMusicError(`login failed: ${lastError}`);
+  }
+
+  // 用单个 token 做一次轻量探活（GET /user/me）：判定令牌是否真的被服务接受。
+  // 不触发 login()，避免自动重登或读任何本地数据库。
+  async function probeToken(t) {
+    if (!t) return false;
+    const p = '/user/me';
+    const headers = { Accept: 'application/json', 'X-Music-API': 'v1', Cookie: `music-token=${t}` };
+    if (useAuthx) headers.authx = signAuthx('GET', p, {}, Buffer.alloc(0));
+    try {
+      const r = await fetchRetry(
+        () => gwFetch(urlBase + API_BASE + p, { headers, redirect: 'manual' }),
+        { attempts: 1 },
+      );
+      const payload = JSON.parse(await r.text());
+      return payload?.code === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  // 纯文本 token、0600、原子替换写入应用自有缓存；login() 启动时从这里恢复会话。
+  function writeTokenCache(t) {
+    if (!tokenCache) return;
+    try {
+      fs.mkdirSync(path.dirname(tokenCache), { recursive: true });
+      const tmp = `${tokenCache}.tmp`;
+      fs.writeFileSync(tmp, t, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, tokenCache);
+      log.info?.('[fnmusic] 授权令牌已写入缓存');
+    } catch (err) {
+      log.warn?.(`[fnmusic] 授权令牌写缓存失败：${err.message}`);
+    }
+  }
+
+  // 用户名与令牌一起落缓存（sidecar），供设置页在不同设备回显；密码永不落盘。
+  const userCache = tokenCache ? `${tokenCache}.user` : null;
+  function writeUserCache(user) {
+    if (!userCache) return;
+    try {
+      fs.mkdirSync(path.dirname(userCache), { recursive: true });
+      const tmp = `${userCache}.tmp`;
+      fs.writeFileSync(tmp, String(user), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, userCache);
+    } catch (err) {
+      log.warn?.(`[fnmusic] 用户名写缓存失败：${err.message}`);
+    }
+  }
+  function readUserCache() {
+    if (!userCache) return '';
+    try { return fs.existsSync(userCache) ? String(fs.readFileSync(userCache, 'utf8')).trim() : ''; } catch { return ''; }
+  }
+
+  // 设置页「飞牛音乐授权」入口：显式账密登录 + 令牌探活 + 写缓存。
+  // 密码只在内存中使用一次，不写入 .env / 缓存 / storage 任何位置。
+  async function linkAccount({ baseUrl: inputBase, username: user, password: pass } = {}) {
+    user = String(user || '').trim();
+    pass = String(pass || '');
+    if (!user || !pass) throw new FnMusicError('请填写飞牛音乐的用户名和密码');
+    if (inputBase) {
+      let next = String(inputBase).trim().replace(/\/+$/, '');
+      if (!/^https?:\/\//i.test(next)) next = `http://${next}`;
+      let parsed;
+      try { parsed = new URL(next); } catch { throw new FnMusicError('网关地址格式无效，请填写如 http://192.168.2.7:6688'); }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new FnMusicError('网关地址只支持 http / https');
+      }
+      urlBase = `${parsed.protocol}//${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`.replace(/\/+$/, '');
+      normalized = false; // 让新地址重新做一次连通探测/回环迁移
+      lastNormAttempt = 0;
+    }
+    await passwordLogin(user, pass);
+    // 令牌必须真的能读接口才算授权成功；OAuth 账号若没设过密码会在这里暴露。
+    if (!(await probeToken(token))) {
+      token = null;
+      throw new FnMusicError('授权失败：令牌未通过校验。飞牛 OAuth 账号请先在飞牛音乐网页版为该账号设置密码后重试');
+    }
+    writeTokenCache(token);
+    writeUserCache(user);
+    return { baseUrl: urlBase, tokenPrefix: String(token).slice(0, 8) };
+  }
+
+  // 供设置页展示：是否已缓存令牌、令牌当前是否有效、实际生效的网关地址。
+  async function authStatus() {
+    let cached = '';
+    try { if (tokenCache && fs.existsSync(tokenCache)) cached = String(fs.readFileSync(tokenCache, 'utf8')).trim(); } catch { /* 缓存不可读视为未连接 */ }
+    const candidate = token || cached;
+    let tokenValid = false;
+    if (candidate) {
+      try { tokenValid = await probeToken(candidate); } catch { /* 探测失败即无效 */ }
+    }
+    return {
+      linked: !!candidate,
+      tokenValid,
+      baseUrl: urlBase,
+      username: readUserCache(),
+      source: token ? 'runtime' : (cached ? 'cache' : 'none'),
+    };
+  }
+
+  // 取消设置页保存的授权：删掉令牌缓存，并清掉当前连接的令牌，
+  // 使下次请求提示用户重新授权，不再复用本次授权。
+  function unlinkAccount() {
+    let removed = false;
+    if (tokenCache) {
+      try {
+        if (fs.existsSync(tokenCache)) {
+          fs.unlinkSync(tokenCache);
+          removed = true;
+        }
+      } catch (err) {
+        throw new FnMusicError(`删除授权令牌缓存失败：${err.message}`);
+      }
+    }
+    token = null;
+    if (userCache) {
+      try { if (fs.existsSync(userCache)) fs.unlinkSync(userCache); } catch { /* 用户名缓存删除失败不影响断开 */ }
+    }
+    return { removed };
   }
 
   function apiHeaders(method, path, query, body, includeVersion = true) {
@@ -357,8 +525,14 @@ export function createFnMusicClient({
       return apiCall(method, path, query, jsonBody, true);
     }
     let payload;
-    try { payload = await r.json(); } catch {
-      throw new FnMusicError(`non-JSON response: HTTP ${r.status}`, undefined, r.status);
+    let rawText = '';
+    try { rawText = await r.text(); payload = JSON.parse(rawText); } catch {
+      // 网关未带会话时会对所有 /music/api/v1/* 兜底返回 200 + 登录页 HTML，
+      // 只报 HTTP 200 用户完全无法判断「请求打到了网页」。补上 content-type
+      // 与响应前 80 字节，让日志能直接看出是登录页而非 JSON 接口。
+      throw new FnMusicError(
+        `non-JSON response: HTTP ${r.status} content-type=${r.headers.get('content-type') || '(none)'} body=${rawText.slice(0, 80).replace(/\s+/g, ' ')}`,
+        undefined, r.status);
     }
     if (payload?.code === 120001 && !retried) {
       await login(true);
@@ -447,6 +621,9 @@ export function createFnMusicClient({
     detectExt,
     get extAvailable() { return extAvailable; },
     login,
+    linkAccount,
+    unlinkAccount,
+    authStatus,
     apiCall,
     openStream,
     signAuthx,

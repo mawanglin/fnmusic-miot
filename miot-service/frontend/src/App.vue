@@ -7,6 +7,7 @@ import SettingsPage from './views/SettingsPage.vue';
 import FullscreenPlayer from './views/FullscreenPlayer.vue';
 import Snackbar from './views/Snackbar.vue';
 import ConfirmDialog from './views/ConfirmDialog.vue';
+import SlIcon from './ui/SlIcon.vue';
 import { detectHostMode, installHostBack, navigation } from './runtime';
 import { disposeStore, initialize, state } from './store';
 
@@ -86,7 +87,7 @@ onUnmounted(() => {
       <p>正在加载</p>
     </div>
     <div v-else-if="state.startupError" class="app-state-page">
-      <div class="state-icon"><span class="material-symbols-outlined">cloud_off</span></div>
+      <div class="state-icon"><SlIcon name="cloud_off" :size="48" /></div>
       <h2>页面加载失败</h2>
       <p>{{ state.startupError }}</p>
       <button class="btn-filled" @click="initialize">重试</button>
@@ -96,9 +97,9 @@ onUnmounted(() => {
       <FullscreenPlayer v-if="navigation.page === 'player'" />
       <MainPage v-if="navigation.page !== 'settings' && navigation.page !== 'player'" />
     </template>
-    <div v-if="state.chatStatus && ['queued', 'preparing', 'generating', 'speaking', 'resuming', 'unknown', 'failed'].includes(state.chatStatus.phase)" class="chat-activity" role="status">
-      {{ ({ queued: 'AI 排队中', preparing: '接管音箱', generating: 'AI 生成回答中', speaking: 'AI 播报中', resuming: '恢复音乐中', unknown: '播报结束未确认，请手动恢复音乐', failed: 'AI 对话失败' } as Record<string, string>)[state.chatStatus.phase] }}
-      <span v-if="state.chatStatus.error"> · {{ state.chatStatus.error }}</span>
+    <!-- 顶部进行中横条：只覆盖处理中的阶段；失败/成功不再常驻（失败详情仅在「对话测试」状态区显示） -->
+    <div v-if="state.chatStatus && ['queued', 'preparing', 'generating', 'speaking', 'resuming', 'unknown'].includes(state.chatStatus.phase)" class="chat-activity" role="status">
+      {{ ({ queued: 'AI 排队中', preparing: '接管音箱', generating: 'AI 生成回答中', speaking: 'AI 播报中', resuming: '恢复音乐中', unknown: '播报结束未确认，请手动恢复音乐' } as Record<string, string>)[state.chatStatus.phase] }}
     </div>
     <Snackbar />
     <ConfirmDialog />

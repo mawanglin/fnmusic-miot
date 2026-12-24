@@ -15,7 +15,6 @@ import { IndexingManager } from '../indexing/manager';
 import { GroupCoordinator } from '../group/coordinator';
 import { URLBuilder } from '../player/url_builder';
 import { AIAnalyzer } from '../voicecmd/ai_analyzer';
-import { OnlineSearcher } from '../voicecmd/online_searcher';
 import { updateDeviceStatusCache } from '../handlers/playlist';
 import { callHostAPI, getHostAPIBaseUrl } from '../utils/http';
 import { findFavoritesPlaylist } from '../utils/favorites';
@@ -24,7 +23,6 @@ import { parseTimeDuration, parseSongsCount, parseSongIndex, detectSleepTimerMod
 import type { PlaylistManager } from '../player/manager';
 import type { SongLocation, ArtistSongLocation } from '../indexing/manager';
 import type { MemoryRecord } from '../memory';
-import type { OnlineSearchResult } from '../voicecmd/online_searcher';
 import type { ConversationMessage, VoiceCommand, PlayMode, AIAnalysisResult, SearchPriority } from '../types';
 import { getDefaultVoiceCommands } from '../voicecmd/defaults';
 import { conversationQuery } from '../conversation/query';
@@ -80,7 +78,6 @@ interface PlayedSong {
 type SongSearchCandidate =
   | { source: 'local_index'; loc: SongLocation }
   | { source: 'remote_song'; song: StandaloneSongCandidate }
-  | { source: 'external_search'; song: OnlineSearchResult };
 
 /**
  * 并行搜歌竞速里的一个待 settle 任务。
@@ -163,6 +160,21 @@ const BUILTIN_PLAY_KEYWORDS = [
   '播放歌曲', '播放音乐', '放首歌', '放歌曲', '我想听歌', '我要听歌',
   '来首歌', '点首歌', '点歌', '听歌', '放音乐', '放歌', '播放',
 ];
+
+/**
+ * 「随机播放李志的歌」这类句式：播放模式词（随机/顺序/循环播放）只是修饰，
+ * 真正意图是点播歌手/歌曲。若把 set_play_mode 当固定口令匹配上，dispatcher
+ * 会在 fixed control 分支直接 return（见 voicecmd/dispatcher.ts），AI 口令分析
+ * 没有机会跑，结果只切了播放模式、歌没搜也没播。
+ * 识别条件：模式关键词自带「播放」二字，且后面还跟着实质内容。
+ * 单独的「随机播放」「顺序播放」argument 为空，不受影响。
+ */
+function isModeWithContent(match: MatchResult): boolean {
+  if (match.command.type !== 'set_play_mode' || !/播放/.test(match.keyword)) return false;
+  // 只针对「随机播放XX的歌」这类「模式词 + 歌手/歌名 + 的歌」句式。
+  // 「随机播放列表循环」等 argument 不匹配，仍是模式控制，不受影响。
+  return /^(.{1,20}?)的(歌|歌曲|曲子|音乐)$/.test(match.argument.trim());
+}
 
 // 「播放音乐」这类无歌名口令在无活动队列时的兜底源：音乐库全部歌曲。
 // 该 id 必须与 miot-service/adapter/songs.mjs 的 VIRTUAL_ID_BASE 一致，
@@ -251,7 +263,6 @@ export class MusicCommandService {
   private playlistManagerMap: PlaylistManagerMap;
   private indexingManager: IndexingManager;
   private aiAnalyzer: AIAnalyzer;
-  private onlineSearcher: OnlineSearcher;
   private memoryService: MemoryService;
   private groupCoordinator?: GroupCoordinator;
   private memoryInitialized: boolean = false;
@@ -275,7 +286,6 @@ export class MusicCommandService {
     this.indexingManager = indexingManager;
     this.aiAnalyzer = aiAnalyzer || new AIAnalyzer();
     this.groupCoordinator = groupCoordinator;
-    this.onlineSearcher = new OnlineSearcher(configManager, groupCoordinator);
     this.memoryService = memoryService || new MemoryService();
   }
 
@@ -310,7 +320,6 @@ export class MusicCommandService {
       request.playlistManagerMap = guardedPlayers(this.playlistManagerMap, options.current);
       request.minaService = guardedDevices(this.minaService, options.current);
       if (this.groupCoordinator) request.groupCoordinator = new GroupCoordinator(request.playlistManagerMap, request.minaService, this.configManager);
-      request.onlineSearcher = new OnlineSearcher(this.configManager, request.groupCoordinator);
       return request.processMessage(msg, options);
     }
     return this.processMessage(msg, options);
@@ -879,14 +888,18 @@ export class MusicCommandService {
           // 序号口令必须包含完整有效的序号，不能把“播放第一周”等名称当作跳播。
           if (item.cmd.type === 'play_index' && parseSongIndex(q.slice(idx)) <= 0) continue;
           const kwLen = Array.from(keyword).length;
+          const candidate: MatchResult = {
+            command: item.cmd,
+            keyword,
+            argument: q.slice(idx + keyword.length).trim(),
+          };
+          // 「随机播放李志的歌」：让位给「播放」搜索口令，否则固定口令抢先
+          // 执行 set_play_mode 后 dispatcher 直接 return，歌没搜也没播。
+          if (isModeWithContent(candidate)) continue;
           if (kwLen > bestKeywordLen || (kwLen === bestKeywordLen && item.priority < bestPriority)) {
             bestKeywordLen = kwLen;
             bestPriority = item.priority;
-            bestMatch = {
-              command: item.cmd,
-              keyword,
-              argument: q.slice(idx + keyword.length).trim(),
-            };
+            bestMatch = candidate;
           }
         }
       }
@@ -1292,6 +1305,18 @@ export class MusicCommandService {
    * 翻译自 Go 版本: voicecmd/engine.go executePlaySong
    */
   private async executePlaySong(songName: string, accountId: string, deviceId: string, artist?: string): Promise<PlayedSong | null> {
+    // 「随机播放李志的歌」让位给 play_song 后，argument 是整句「李志的歌」。
+    // 这不是歌名而是「歌手 + 口语后缀」，应交给 play_artist 按歌手搜整批曲目；
+    // 直接按歌名搜「李志的歌」会 0 命中。只在后缀句式明确时才转向，正常歌名不动。
+    const spokenArtist = songName.match(/^(.{1,20}?)的(?:歌|歌曲|曲子|音乐)$/u);
+    if (spokenArtist && !artist) {
+      const name = spokenArtist[1].trim();
+      if (name) {
+        songloft.log.info(`[MusicCommandService] Play song → artist from spoken suffix: "${songName}" → "${name}"`);
+        return this.executePlayArtist(name, accountId, deviceId);
+      }
+    }
+
     this.cancelPendingResume(accountId, deviceId);
     const pm = await this.playlistManagerMap.getOrCreate(accountId, deviceId);
 
@@ -1515,7 +1540,7 @@ export class MusicCommandService {
   ): Promise<PlayedSong | null> {
     songloft.log.warn(`[MusicCommandService] Local artist/playlist unavailable, trying external search: "${keyword}"`);
     try {
-      // 歌手/歌单名称仅作 keyword，不伪装成具体歌名 hint，避免限制 topone 的候选。
+      // 歌手/歌单名称仅作 keyword，不伪装成具体歌名 hint，避免限制搜索源的候选。
       const candidate = await this.findExternalSongCandidate(keyword, null);
       if (candidate) {
         const played = await this.playSongCandidate(candidate, pm, keyword, keyword, accountId, deviceId);
@@ -1594,10 +1619,8 @@ export class MusicCommandService {
    * 「未找到歌曲」，而另一个源可能明明是好的——三种策略里只有 parallel 缺这一步。
    *
    * 回落用的是**同一批已经在跑的任务**（firstSuccessfulSongCandidate 把未 settle 的任务原样
-   * 交回来），不是重新调 findXxxSongCandidate：重搜会二次打外部搜索接口，更要紧的是
-   * external_search 的播放路径有导入副作用（playSearchResult → importSong + 追加歌单 + 增量
-   * 索引），重搜后同一首歌可能被导入两遍。每个 slot 在 settle 时即从 pending 剔除，
-   * 循环次数上界 = 任务数，每个候选最多只试一次，不存在循环重试。
+   * 交回来），不是重新调 findXxxSongCandidate：重搜会重复打飞牛搜索接口。每个 slot 在 settle
+   * 时即从 pending 剔除，循环次数上界 = 任务数，每个候选最多只试一次，不存在循环重试。
    *
    * 回落时**刻意不再** pm.prepareForNewPlayback() / minaService.stopPlay()：executePlaySong
    * 进搜索前已经打断过一次，这里重复打断会掐掉上一个候选可能已经开始出声的流。
@@ -1710,7 +1733,7 @@ export class MusicCommandService {
    *    setTimeout / URL 等，见 internal/jsruntime/polyfill.go）。`new AbortController()` 会抛
    *    ReferenceError，被本函数的 catch 吞掉后**恒定返回 false**，于是并行搜歌里每个
    *    remote_song 候选都被判死，不做体检的外部搜索结果无条件胜出。改用
-   *    X-Fetch-Timeout-Ms 头 + Promise.race，与 online_searcher.ts 的带超时 fetch 同一套写法。
+   *    X-Fetch-Timeout-Ms 头 + Promise.race 做超时控制。
    *
    * 2. 不要探测自家服务端的 URL。后端 MarshalJSON 对所有类型都输出相对路径
    *    `/api/v1/songs/{id}/play`，所以库里的歌**永远**走这一支，探它有两个害处：
@@ -1792,12 +1815,29 @@ export class MusicCommandService {
   private async findLibrarySongCandidate(songName: string): Promise<SongSearchCandidate | null> {
     const started = Date.now();
     try {
+      // 两个开关分别控制飞牛本地曲库 / ext 联网音源；缺省视为开启，兼容旧配置。
+      const cfg = await this.configManager.getConfig();
+      const allowLocal = cfg.fnmusic_local_search_enabled !== false;
+      const allowOnline = cfg.fnmusic_online_search_enabled !== false;
+      if (!allowLocal && !allowOnline) {
+        songloft.log.info(`[MusicCommandService] Library search disabled by config (local+online off): ${songName}`);
+        return null;
+      }
       const rows = await songloft.songs.search(songName) as any[];
       if (!Array.isArray(rows) || rows.length === 0) {
         songloft.log.info(`[MusicCommandService] Library search missed for: ${songName}`);
         return null;
       }
-      const best = this.pickLibrarySong(rows, songName);
+      // 按 is_online 过滤：本地搜索只留曲库曲目，外部搜索只留 ext 联网音源。
+      const allowed = rows.filter((s) => {
+        const online = s?.is_online === true || s?.isOnline === true;
+        return online ? allowOnline : allowLocal;
+      });
+      if (allowed.length === 0) {
+        songloft.log.info(`[MusicCommandService] Library search filtered out by config for: ${songName} (local=${allowLocal}, online=${allowOnline})`);
+        return null;
+      }
+      const best = this.pickLibrarySong(allowed, songName);
       if (!best) {
         songloft.log.info(`[MusicCommandService] Library search has no relevant match for: ${songName}`);
         return null;
@@ -1844,22 +1884,10 @@ export class MusicCommandService {
     songName: string,
     hint: { title: string; artist?: string; duration?: number } | null,
   ): Promise<SongSearchCandidate | null> {
-    // 先查飞牛音乐（零配置）；未命中或整体被 FNMUSIC_MIOT_LIB_SEARCH=0 关掉时，
-    // 再按用户自配的外部搜索源兜底，原有行为完整保留。
-    const library = await this.findLibrarySongCandidate(songName);
-    if (library) return library;
-    if (!(await this.onlineSearcher.isExternalSearchConfigured())) {
-      songloft.log.info('[MusicCommandService] External search not configured, skip online search');
-      return null;
-    }
-
-    const song = await this.onlineSearcher.search(songName, hint);
-    if (!song) {
-      songloft.log.warn(`[MusicCommandService] Online search missed for: ${songName}`);
-      return null;
-    }
-
-    return { source: 'external_search', song };
+    // 搜索统一走飞牛音乐（本地曲库 + ext 联网音源），由
+    // fnmusic_local_search_enabled / fnmusic_online_search_enabled 两个开关控制。
+    // 用户自配的外部搜索源已移除，不再作为兜底。
+    return await this.findLibrarySongCandidate(songName);
   }
 
   private async playSongCandidate(
@@ -1885,18 +1913,6 @@ export class MusicCommandService {
           artist: candidate.song.artist,
         } : null;
       }
-      case 'external_search': {
-        // 外部搜索播放成功后，由 playSearchResult 增量把这首歌加入索引（见 addImportedSong），
-        // 后续可直接本地命中，无需为一首独立远程歌曲重建全部歌单缓存。
-        // 传入 pm：若已配置导入歌单，接管为完整歌单播放，播完自动续播（issue #53）。
-        const played = await this.onlineSearcher.playSearchResult(
-          candidate.song, accountId, deviceId, this.minaService, this.indexingManager, pm,
-        );
-        return played ? {
-          songName: candidate.song.title,
-          artist: candidate.song.artist || '',
-        } : null;
-      }
     }
   }
 
@@ -1914,7 +1930,7 @@ export class MusicCommandService {
   /**
    * 播放一首独立歌曲（不在任何歌单里）。
    *
-   * 交给 PlaylistManager 建立「点播歌曲在前」的临时歌手列表——playCurrent 已经把
+   * 交给 PlaylistManager 建立单曲点播队列（播完跳 收藏 → 猜你喜欢 → 全部歌曲）——playCurrent 已经把
    * 「读 config 拿 force_mp3/normalize → 构 URL → 分组扇出 → 注册切歌定时器 → 预热 → 更新
    * 播放状态」全做了。旧实现手写直推，漏掉 force_mp3 后音箱拿到不能解码的流就亮灯不出声
    * （songloft-org/songloft-plugin-miot#62），也不注册定时器、网页端看不到在播什么。
@@ -1943,45 +1959,52 @@ export class MusicCommandService {
   ): Promise<SongLocation | null> {
     songloft.log.info(`[MusicCommandService] Matched song: ${loc.songTitle} - ${loc.artist} playlist="${loc.playlistName}" playlistId=${loc.playlistId} songIndex=${loc.songIndex}`);
 
-    // 获取设备配置中的播放模式
-    let playMode: PlayMode = 'order';
-    const devices = await this.configManager.getDevices(accountId);
-    const devCfg = devices.find(d => d.device_id === deviceId);
-    if (devCfg && devCfg.play_mode) {
-      playMode = devCfg.play_mode as PlayMode;
-    }
+    // 语音点歌只播命中的这一首：先把 location 展开成完整 Song（type/duration/url 都要保留，
+    // 否则电台转码与自动切歌定时器会失效），再交给 PlaylistManager 的单曲点播入口。
+    const resolveSong = async (location: SongLocation): Promise<any | null> => {
+      if (location.songId) {
+        try {
+          const song: any = await songloft.songs.getById(location.songId);
+          if (song && song.url) return song;
+        } catch (e) {
+          songloft.log.warn(`[MusicCommandService] getById(${location.songId}) failed: ${String(e)}`);
+        }
+      }
+      try {
+        const songs: any[] = await songloft.playlists.getSongs(location.playlistId, { limit: 100000 } as any);
+        const song = songs && songs[location.songIndex];
+        if (song && song.url) return song;
+      } catch (e) {
+        songloft.log.warn(`[MusicCommandService] playlist songs lookup failed for ${location.playlistId}: ${String(e)}`);
+      }
+      return null;
+    };
 
-    // 按 songId 定位播放：songIndex 来自缓存快照，歌单增删歌曲后会错位（#420）；
-    // songId 是稳定标识，playPlaylistFromSong 在重新加载歌单后按 ID 精确定位。
-    const ok = loc.songId
-      ? await pm.playPlaylistFromSong(loc.playlistId, loc.songId, playMode, loc.songIndex)
-      : await pm.play(loc.playlistId, loc.songIndex, playMode);
-    if (ok) {
-      songloft.log.info(`[MusicCommandService] Play song success: ${loc.songTitle} playlist="${loc.playlistName}" index=${loc.songIndex} mode=${playMode}`);
-      return loc;
-    }
-
-    // 播放失败且因歌单 ID 已失效（扫描后 auto-create 歌单 ID 变化）：刷新索引后重试一次
-    if (pm.isLastPlayNotFound()) {
-      songloft.log.warn(`[MusicCommandService] Stale playlist ID ${loc.playlistId}, refreshing index and retrying`);
+    let target = loc;
+    let song = await resolveSong(target);
+    if (!song) {
+      // 歌单 ID 失效（扫描后 auto-create 歌单 ID 变化）：刷新索引后按歌名重试一次
+      songloft.log.warn(`[MusicCommandService] Song detail unavailable for ${loc.songTitle}, refreshing index and retrying`);
       await this.indexingManager.refresh();
       const newLoc = await this.indexingManager.findSongByName(searchTerm);
       if (newLoc) {
         songloft.log.info(`[MusicCommandService] Re-matched after refresh: ${newLoc.songTitle} playlist="${newLoc.playlistName}" playlistId=${newLoc.playlistId} songIndex=${newLoc.songIndex}`);
-        const retryOk = newLoc.songId
-          ? await pm.playPlaylistFromSong(newLoc.playlistId, newLoc.songId, playMode, newLoc.songIndex)
-          : await pm.play(newLoc.playlistId, newLoc.songIndex, playMode);
-        if (retryOk) {
-          songloft.log.info(`[MusicCommandService] Retry play song success: ${newLoc.songTitle}`);
-          return newLoc;
-        }
+        song = await resolveSong(newLoc);
+        if (song) target = newLoc;
       }
+    }
+    if (!song) {
       songloft.log.error(`[MusicCommandService] Retry play song failed after index refresh: ${requestedSongName}`);
       return null;
     }
 
-    songloft.log.error(`[MusicCommandService] Play song failed: ${loc.songTitle}`);
-    return null;
+    const ok = await pm.playOneOffSong(song, '单曲: ' + (target.songTitle || song.title || ''));
+    if (!ok) {
+      songloft.log.error(`[MusicCommandService] Play song failed: ${loc.songTitle}`);
+      return null;
+    }
+    songloft.log.info(`[MusicCommandService] Play song success (single): ${target.songTitle} playlist="${target.playlistName}" index=${target.songIndex}`);
+    return target;
   }
 
   /**

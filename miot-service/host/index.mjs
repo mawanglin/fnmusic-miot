@@ -28,7 +28,8 @@ import { createGatewaySettings, createGatewayManager } from './gateway-settings.
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const execFileAsync = promisify(execFile);
 
-// fnmusic-ext keeps credentials in /repo/.env (bind-mounted into the container).
+// 正式部署由 cmd/main 注入 MIOT_ENV_FILE，指向 appdata 下的持久 .env；
+// 手工运行时回退到仓库目录，方便本地开发。
 function loadEnvFile(file) {
   if (!file || !fs.existsSync(file)) return;
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
@@ -40,7 +41,7 @@ function loadEnvFile(file) {
     if (!process.env[m[1]]) process.env[m[1]] = v;
   }
 }
-loadEnvFile(process.env.MIOT_ENV_FILE);
+loadEnvFile(process.env.MIOT_ENV_FILE || path.join(ROOT, '.env'));
 if (!process.env.FNMUSIC_USERNAME && process.env.FNMUSIC_IMPORT_USERNAME) {
   process.env.FNMUSIC_USERNAME = process.env.FNMUSIC_IMPORT_USERNAME;
 }
@@ -75,16 +76,21 @@ const nasIp = process.env.FNMUSIC_NAS_IP || '';
 const listenPort = Number(process.env.MIOT_PORT || 8775);
 const publicPort = Number(process.env.MIOT_PUBLIC_PORT || listenPort);
 const defaultServerHost = nasIp ? `http://${nasIp}:${publicPort}` : '';
+// 只监听具体地址，绝不对 0.0.0.0 开放。老版本 .env 里可能残留 0.0.0.0，
+// 这里兜底换成 NAS 的 LAN IP；没有 LAN IP 时退到回环，绝不回退到全网卡监听。
+const requestedHost = (process.env.MIOT_HOST || '').trim();
+const listenHost = requestedHost && !/^(0\.0\.0\.0|::)$/.test(requestedHost)
+  ? requestedHost : (nasIp || '127.0.0.1');
 
 const cfg = {
-  host: process.env.MIOT_HOST || '0.0.0.0',
+  host: listenHost,
   port: listenPort,
   publicPort,
   dataDir,
   staticDir: path.resolve(process.env.MIOT_STATIC_DIR || path.join(ROOT, 'static')),
   distFile: path.resolve(process.env.MIOT_DIST || path.join(ROOT, 'bundle/main.js')),
   token: loadOrCreateToken(),
-  // The control port is published on 0.0.0.0 for the speaker; auth must be ON.
+  // 控制层对 NAS 所在 LAN 开放（音箱回访必需），因此鉴权必须保持开启。
   requireAuth: !/^(0|false|no|off)$/i.test(process.env.MIOT_REQUIRE_AUTH || 'true'),
   serverHost: (process.env.MIOT_SERVER_HOST || defaultServerHost).replace(/\/$/, ''),
   forceServerHost: /^(1|true|yes|on)$/i.test(process.env.MIOT_SERVER_HOST_FORCE || ''),
@@ -99,10 +105,10 @@ const cfg = {
     || `http://127.0.0.1:${process.env.FNMUSIC_GATEWAY_PORT || '6688'}`,
   fnUsername: process.env.FNMUSIC_USERNAME || '',
   fnPassword: process.env.FNMUSIC_PASSWORD || '',
-  // Read-only bind mount of trim.music/db (see docker-compose.yml). Used by
-  // scripts/fnmusic_token.py to find a live music-token session.
+  // fork：从飞牛音乐数据库挑一个服务端认可的会话（需 root），与账密授权并存。
   musicDbPath: process.env.FNMUSIC_DB_PATH || '/fnmusic-db/music.db',
   tokenScript: path.join(ROOT, 'scripts/fnmusic_token.py'),
+  // 令牌缓存（应用自有普通文本文件）：数据库会话与设置页账密授权都写在这里。
   tokenCache: path.join(dataDir, 'fnmusic-token'),
   ffmpeg: process.env.FFMPEG_BIN || '/usr/bin/ffmpeg',
   ffprobe: process.env.FFPROBE_BIN || '/usr/bin/ffprobe',
@@ -193,8 +199,9 @@ const fn = createFnMusicClient({
   recoverBaseUrl: (failed) => gateway.recover(failed),
   username: cfg.fnUsername,
   password: cfg.fnPassword,
-  tokenProvider: resolveFnToken,
   log,
+  tokenProvider: resolveFnToken,
+  tokenCache: cfg.tokenCache,
   // 手动模式下不做自动发现，用户填的地址连不上也只如实报告（设置页 / 状态接口）。
   discoverGateway: (opts) => (gateway.mode === 'manual' ? Promise.resolve({ ok: false, tried: 0 }) : discovery.discover(opts)),
   onGatewayResolved: (found) => (gateway.mode === 'manual' ? undefined : discovery.persist(found)),
@@ -226,7 +233,7 @@ await globalThis.onInit();
 const diagnostics = createDiagnostics({ cfg, storage, log, gateway: discovery });
 await diagnostics.initFromConfig();
 const ports = createPorts({ cfg, log });
-const server = await startServer({ cfg, streamHandler, coverHandler, lyricHandler, spectrumHandler, compat, gateway, log, diagnostics, ports });
+const server = await startServer({ cfg, streamHandler, coverHandler, lyricHandler, spectrumHandler, compat, gateway, log, diagnostics, ports, fn });
 
 // 启动即校验一次飞牛地址；连不上且是自动模式时，这里就会触发探测与切换。
 void gateway.status({ fresh: true }).then((s) => {

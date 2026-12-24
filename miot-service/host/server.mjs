@@ -192,9 +192,9 @@ function mergePlayParams(searchParams, opts) {
 // 推流访问日志（[ACCESS]）跟随全局调试开关（diagnostics 状态），不再固定开启；
 // 见 host/diagnostics.mjs 与工具箱「调试与诊断」。
 
-export async function startServer({ cfg, streamHandler, coverHandler, lyricHandler, spectrumHandler, compat, gateway, log, diagnostics, ports }) {
+export async function startServer({ cfg, streamHandler, coverHandler, lyricHandler, spectrumHandler, compat, gateway, log, diagnostics, ports, fn }) {
   const accessLogEnabled = () => (diagnostics ? diagnostics.accessLogEnabled() : true);
-  const server = http.createServer(async (req, res) => {
+  const requestHandler = async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     let pathname = url.pathname;
     const queryString = url.search.replace(/^\?/, '');
@@ -204,7 +204,8 @@ export async function startServer({ cfg, streamHandler, coverHandler, lyricHandl
       //    /compat/status 是给独立控制台用的只读能力状态（ext 可选增强标志），
       //    走 nodeconsole 的常规反代，令牌由它注入。
       if (pathname === '/health' || pathname === '/healthz' || pathname === '/sync'
-          || pathname === '/compat/status' || pathname === '/compat/library-search') {
+          || pathname === '/compat/status' || pathname === '/compat/library-search'
+          || pathname === '/compat/library-search-detail') {
         const result = await compat.handle(pathname, req, url);
         res.writeHead(result.statusCode || 200, result.headers || { 'Content-Type': 'application/json' });
         res.end(result.body ?? '');
@@ -213,7 +214,7 @@ export async function startServer({ cfg, streamHandler, coverHandler, lyricHandl
 
       // 1b) 飞牛音乐连接设置（设置页 / 首次引导）：状态、测试、自动探测、保存。
       //     必须带令牌；面板经 nodeconsole 反代访问，令牌由它注入。
-      if (pathname.startsWith('/fnmusic/')) {
+      if (pathname.startsWith('/fnmusic/') && !pathname.startsWith('/fnmusic/auth/')) {
         const json = (statusCode, payload) => {
           res.writeHead(statusCode, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify(payload));
@@ -314,6 +315,17 @@ export async function startServer({ cfg, streamHandler, coverHandler, lyricHandl
         return;
       }
 
+      // 2c) 分类封面：专辑/歌手/歌单没有曲库数字 id，带官方 coverId 走同一个代理。
+      //    与 2b 一样免鉴权，面板 <img> 直接可取。
+      if (pathname === '/compat/cover') {
+        const cid = String(url.searchParams.get('coverId') || '').trim();
+        const result = cid ? await coverHandler({ coverId: cid })
+          : { statusCode: 404, headers: {}, body: '' };
+        res.writeHead(result.statusCode, result.headers || {});
+        if (result.stream) result.stream.pipe(res); else res.end(result.body ?? '');
+        return;
+      }
+
       // 2d) 诊断端点（宿主级，Node 直接处理，不走插件 QuickJS）：
       //     GET  /diagnostics/logs     导出运行日志（text/plain 附件）
       //     POST /diagnostics/debug-mode  同步全局调试开关（门控 [ACCESS] 日志）
@@ -345,7 +357,22 @@ export async function startServer({ cfg, streamHandler, coverHandler, lyricHandl
         res.end(result.body);
         return;
       }
-
+      // 手机端导出：服务端把日志落到应用配置文件夹，前端只弹提示引导去 NAS 取。
+      // 手机 WebView 拦 blob 下载、复制大量文本会卡顿，落盘最稳。
+      if (pathname === '/diagnostics/logs/save' && diagnostics) {
+        if (!authorized(req, url, cfg)) { res.writeHead(401); res.end('unauthorized'); return; }
+        if (req.method !== 'POST') { res.writeHead(405, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'method not allowed' })); return; }
+        try {
+          const saved = await diagnostics.saveLogsToFile({ lines: url.searchParams.get('lines') });
+          log.info(`[diagnostics] log saved to config dir: ${saved.path} (${saved.bytes}B)`);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, filename: saved.filename, path: saved.path, bytes: saved.bytes }));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
+        }
+        return;
+      }
       // 2e) 服务端口设置与首次安装/升级引导（宿主级，Node 直接处理）：
       //     GET  /ports/config      当前端口与 pending 状态
       //     GET  /ports/suggest     探测两个可用的随机端口
@@ -383,6 +410,41 @@ export async function startServer({ cfg, streamHandler, coverHandler, lyricHandl
         return;
       }
 
+      // 2f) 飞牛音乐授权（宿主级，Node 直接处理，复用 fn client 的账密登录）：
+      //     GET  /fnmusic/auth/status  是否已缓存令牌、令牌是否有效、网关地址
+      //     POST /fnmusic/auth/link     { baseUrl?, username, password } 账密换取令牌并落缓存
+      //     POST /fnmusic/auth/unlink   删除缓存令牌并断开当前连接
+      //     密码只走内存、不落盘；与读 DB 的旧路径并存，互不破坏。
+      if (fn && pathname.startsWith('/fnmusic/auth/')) {
+        if (!authorized(req, url, cfg)) { res.writeHead(401); res.end('unauthorized'); return; }
+        const sendJson = (code, payload) => {
+          res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(payload));
+        };
+        try {
+          if (pathname === '/fnmusic/auth/status' && req.method === 'GET') {
+            sendJson(200, await fn.authStatus());
+            return;
+          }
+          if (pathname === '/fnmusic/auth/link' && req.method === 'POST') {
+            const raw = await collectBody(req);
+            const body = raw ? JSON.parse(raw) : {};
+            const result = await fn.linkAccount(body);
+            sendJson(200, { success: true, ...result });
+            return;
+          }
+          if (pathname === '/fnmusic/auth/unlink' && req.method === 'POST') {
+            const result = fn.unlinkAccount();
+            sendJson(200, { success: true, ...result });
+            return;
+          }
+          sendJson(405, { error: 'method not allowed' });
+        } catch (err) {
+          sendJson(400, { success: false, error: String(err?.message || err) });
+        }
+        return;
+      }
+
       // 3) Vue panel static assets (served behind the fnOS同源 gateway).
       const file = resolveStatic(cfg.staticDir, pathname);
       if (file) {
@@ -392,11 +454,17 @@ export async function startServer({ cfg, streamHandler, coverHandler, lyricHandl
       }
 
       // 4) Everything else is the plugin's REST surface.
-      if (!authorized(req, url, cfg)) { res.writeHead(401); res.end('unauthorized'); return; }
+      // DLNA 端点是 UPnP 渲染器：手机等投音客户端不会带应用 token。对齐上游
+      // plugin.json 的 publicPaths=["/dlna"] 设计，对 /dlna/ 端点豁免 token
+      // 鉴权，安全边界由 receiver 内部的 isLAN(remoteAddr) 保证——只接受局域网
+      // 投音，非局域网 IP 仍在 receiver.handle() 里被 403 拒绝。配置接口
+      // /receiver/config 不在豁免范围，改配置仍需 token。
+      const pluginPath = stripPluginPrefix(pathname);
+      if (!pluginPath.startsWith('/dlna/') && !authorized(req, url, cfg)) { res.writeHead(401); res.end('unauthorized'); return; }
       const body = await collectBody(req);
       const hreq = {
         method: req.method || 'GET',
-        path: stripPluginPrefix(pathname),
+        path: pluginPath,
         headers: flatHeaders(req.headers),
         body,
         query: queryString,
@@ -437,11 +505,12 @@ export async function startServer({ cfg, streamHandler, coverHandler, lyricHandl
       if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: String(err?.message || err) }));
     }
-  });
+  };
+  const server = http.createServer(requestHandler);
 
   const wss = new WebSocketServer({ noServer: true });
   let wsSeq = 0;
-  server.on('upgrade', (req, socket, head) => {
+  const upgradeHandler = (req, socket, head) => {
     const url = new URL(req.url, 'http://localhost');
     if (!authorized(req, url, cfg)) { socket.destroy(); return; }
     wss.handleUpgrade(req, socket, head, (ws) => {
@@ -456,7 +525,8 @@ export async function startServer({ cfg, streamHandler, coverHandler, lyricHandl
       Promise.resolve(globalThis.onWebSocket?.(wsreq, inbound))
         .catch((err) => log.error(`[ws] ${err.stack || err.message}`));
     });
-  });
+  };
+  server.on('upgrade', upgradeHandler);
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -464,10 +534,28 @@ export async function startServer({ cfg, streamHandler, coverHandler, lyricHandl
   });
   log.info(`[server] listening on ${cfg.host}:${cfg.port}`);
 
+  // The control layer (bundle/main.js) runs in THIS process and calls back into
+  // the host API via callHostAPI -> 127.0.0.1.  Bind loopback as well so those
+  // internal fetches never hairpin through the LAN IP (which is unreachable
+  // from inside the container on some package-mode installs).  Loopback is not
+  // 0.0.0.0, so this stays within the non-root / no-wildcard review rules.
+  // If cfg.host is already loopback, reuse the single server.
+  let loopbackServer = null;
+  if (cfg.host !== '127.0.0.1' && cfg.host !== 'localhost' && cfg.host !== '::1') {
+    loopbackServer = http.createServer(requestHandler);
+    loopbackServer.on('upgrade', upgradeHandler);
+    await new Promise((resolve, reject) => {
+      loopbackServer.once('error', reject);
+      loopbackServer.listen(cfg.port, '127.0.0.1', () => { loopbackServer.off('error', reject); resolve(); });
+    });
+    log.info(`[server] internal API also listening on 127.0.0.1:${cfg.port}`);
+  }
+
   return {
     async close() {
       for (const client of wss.clients) client.terminate();
       await new Promise((resolve) => wss.close(resolve));
+      if (loopbackServer) await new Promise((resolve) => loopbackServer.close(resolve));
       await new Promise((resolve) => server.close(resolve));
     },
   };

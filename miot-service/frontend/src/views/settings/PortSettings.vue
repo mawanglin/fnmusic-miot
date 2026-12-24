@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import SectionCard from '../../ui/SectionCard.vue';
-import SettingRow from '../../ui/SettingRow.vue';
 import SlButton from '../../ui/SlButton.vue';
 import SlInput from '../../ui/SlInput.vue';
 import SlStatusChip from '../../ui/SlStatusChip.vue';
@@ -39,37 +38,20 @@ interface ApplyResult {
 const loading = ref(true);
 const saving = ref(false);
 const suggestBusy = ref(false);
-const error = ref('');
 const config = ref<PortConfig | null>(null);
 
 const controlInput = ref('');
 const consoleInput = ref('');
 
-// 应用端口后：服务重启提示与（仅限局域网直连场景的）新地址跳转。
-const applied = ref<ApplyResult | null>(null);
-const previousConsolePort = ref(0);
-
-const isDirectTcp = computed(() => {
-  const p = Number(window.location.port);
-  return p > 0 && p === previousConsolePort.value;
-});
-const newConsoleUrl = computed(() => {
-  if (!applied.value || !isDirectTcp.value) return '';
-  const proto = window.location.protocol;
-  const host = window.location.hostname;
-  return `${proto}//${host}:${applied.value.console_port}/`;
-});
-
 async function loadConfig(): Promise<void> {
   loading.value = true;
-  error.value = '';
   try {
     const cfg = await hostRequest<PortConfig>('GET', '/ports/config');
     config.value = cfg;
     controlInput.value = String(cfg.control_port);
     consoleInput.value = String(cfg.console_port);
   } catch (err) {
-    error.value = messageOf(err);
+    notify(messageOf(err), 'error');
   } finally {
     loading.value = false;
   }
@@ -78,6 +60,9 @@ async function loadConfig(): Promise<void> {
 const pending = computed(() => state.portSetupPending || !!config.value?.pending);
 
 const validationError = computed(() => {
+  // 配置尚未加载完成时输入框为空（Number('')===0 会被误判为端口越界），
+  // 此时不做校验，避免每次进入设置页时红字闪现。
+  if (loading.value) return '';
   const c = Number(controlInput.value);
   const n = Number(consoleInput.value);
   if (!Number.isInteger(c) || !Number.isInteger(n)) return '端口必须是 1024~65535 之间的整数';
@@ -89,12 +74,15 @@ const validationError = computed(() => {
   return '';
 });
 
-const canSave = computed(() => !saving.value && !validationError.value && !!config.value);
+// 输入框为空时 validationError 不提示（属编辑中间态），这里单独拦截，防止误提交空值。
+const canSave = computed(() =>
+  !loading.value && !saving.value && !validationError.value &&
+  controlInput.value !== '' && consoleInput.value !== '' && !!config.value,
+);
 
 async function suggestPorts(): Promise<void> {
   if (suggestBusy.value) return;
   suggestBusy.value = true;
-  error.value = '';
   try {
     const res = await hostRequest<{ control_port: number; console_port: number }>(
       'GET',
@@ -104,7 +92,7 @@ async function suggestPorts(): Promise<void> {
     consoleInput.value = String(res.console_port);
     notify('已填入两个可用的随机端口', 'success');
   } catch (err) {
-    error.value = messageOf(err);
+    notify(messageOf(err), 'error');
   } finally {
     suggestBusy.value = false;
   }
@@ -112,19 +100,12 @@ async function suggestPorts(): Promise<void> {
 
 async function applyPorts(): Promise<void> {
   if (!canSave.value) return;
-  if (validationError.value) {
-    error.value = validationError.value;
-    return;
-  }
   saving.value = true;
-  error.value = '';
   try {
     const res = await hostRequest<ApplyResult>('POST', '/ports/apply', {
       control_port: Number(controlInput.value),
       console_port: Number(consoleInput.value),
     });
-    previousConsolePort.value = res.previous_console_port;
-    applied.value = res;
     state.portSetupPending = false;
     clearPortSetupPending();
     if (config.value) config.value = { ...config.value, pending: false };
@@ -134,7 +115,7 @@ async function applyPorts(): Promise<void> {
       notify('端口未变化，无需重启', 'info');
     }
   } catch (err) {
-    error.value = messageOf(err);
+    notify(messageOf(err), 'error');
   } finally {
     saving.value = false;
   }
@@ -143,7 +124,6 @@ async function applyPorts(): Promise<void> {
 async function keepDefault(): Promise<void> {
   if (saving.value) return;
   saving.value = true;
-  error.value = '';
   try {
     await hostRequest('POST', '/ports/setup-done');
     state.portSetupPending = false;
@@ -151,17 +131,10 @@ async function keepDefault(): Promise<void> {
     if (config.value) config.value = { ...config.value, pending: false };
     notify('已保持默认端口', 'success');
   } catch (err) {
-    error.value = messageOf(err);
+    notify(messageOf(err), 'error');
   } finally {
     saving.value = false;
   }
-}
-
-function openNewConsole(): void {
-  if (newConsoleUrl.value) window.location.href = newConsoleUrl.value;
-}
-function reloadPage(): void {
-  window.location.reload();
 }
 
 onMounted(loadConfig);
@@ -175,7 +148,7 @@ onMounted(loadConfig);
       icon="info"
       tone="warning"
       flat
-      description="首次安装或升级后，建议确认控制层与控制台使用的端口。可直接保持默认，或手动填写 / 自动填充两个可用端口。"
+      description="首次安装或升级后确认端口；可保持默认，或手动填写/自动填充。"
     >
       <template #actions>
         <SlStatusChip label="待设置" tone="warning" icon="warning" />
@@ -191,24 +164,7 @@ onMounted(loadConfig);
       </div>
     </SectionCard>
 
-    <SectionCard
-      title="当前端口"
-      icon="dns"
-      description="主入口（飞牛音乐桌面图标 / 注入面板）走系统 socket，不随端口变化失联；仅局域网直连控制台需改用新地址。"
-    >
-      <div v-if="loading" class="field-help">正在读取端口配置…</div>
-      <template v-else-if="config">
-        <SettingRow title="控制层端口" :subtitle="`小爱音箱回访与飞牛音乐网关访问 miot 控制层使用的端口（默认 ${config.default_control_port}）`">
-          <SlStatusChip :label="String(config.control_port)" tone="neutral" />
-        </SettingRow>
-        <SettingRow title="控制台端口" :subtitle="`局域网浏览器直连控制台使用的端口（默认 ${config.default_console_port}）`">
-          <SlStatusChip :label="String(config.console_port)" tone="neutral" />
-        </SettingRow>
-      </template>
-      <p v-if="error" class="field-error">{{ error }}</p>
-    </SectionCard>
-
-    <SectionCard title="修改端口" icon="swap_horiz" description="两个端口必须不同，且为 1024~65535 之间未被占用的整数。">
+    <SectionCard title="修改端口" icon="swap_horiz">
       <div class="form-body">
         <div class="port-fields">
           <label class="port-field">
@@ -235,14 +191,12 @@ onMounted(loadConfig);
             class="port-suggest-btn"
             variant="tonal"
             label="自动填充"
-            icon="auto_awesome"
+            icon="auto_fix_high"
             :disabled="loading || saving || suggestBusy"
             @click="suggestPorts"
           />
-        </div>
-        <p v-if="validationError" class="field-error">{{ validationError }}</p>
-        <div class="field-actions">
           <SlButton
+            class="port-save-btn"
             variant="filled"
             label="保存并应用"
             icon="save"
@@ -250,42 +204,7 @@ onMounted(loadConfig);
             @click="applyPorts"
           />
         </div>
-      </div>
-    </SectionCard>
-
-    <SectionCard
-      v-if="applied"
-      title="已提交"
-      icon="check"
-      :tone="applied.changed ? 'default' : 'default'"
-      :description="applied.changed ? `服务正在以新端口重启（约 ${applied.restart_delay_seconds} 秒后生效）。` : '端口未变化，无需重启。'"
-    >
-      <div class="form-body">
-        <SettingRow title="控制层端口" :subtitle="`新值 ${applied.control_port}`">
-          <SlStatusChip :label="String(applied.control_port)" tone="success" />
-        </SettingRow>
-        <SettingRow title="控制台端口" :subtitle="`新值 ${applied.console_port}`">
-          <SlStatusChip :label="String(applied.console_port)" tone="success" />
-        </SettingRow>
-        <p class="field-help">
-          主入口（飞牛音乐桌面图标 / 注入面板）为系统 socket，端口变更不影响其可用性，稍等几秒刷新本页即可恢复。
-        </p>
-        <div v-if="applied.changed" class="field-actions">
-          <SlButton
-            v-if="isDirectTcp"
-            variant="filled"
-            label="在新地址打开控制台"
-            icon="open_in_new"
-            @click="openNewConsole"
-          />
-          <SlButton
-            v-else
-            variant="outlined"
-            label="刷新页面"
-            icon="refresh"
-            @click="reloadPage"
-          />
-        </div>
+        <p v-if="validationError" class="field-error">{{ validationError }}</p>
       </div>
     </SectionCard>
 
@@ -294,21 +213,31 @@ onMounted(loadConfig);
 
 <style scoped>
 .port-settings { display: flex; flex-direction: column; gap: 16px; min-width: 0; max-width: 100%; }
-/* 桌面端两个端口输入框 + 「自动填充」三者等宽；用 grid 的 minmax(0,…) 保证永不超出容器宽度
-   （旧版 flex + nowrap + 固定 120px 输入框在手机上必然溢出，整个设置子页面被手指左右拖）。 */
-.port-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: end; min-width: 0; }
+/* 桌面端两个端口输入框 + 「自动填充」+「保存并应用」四者等宽一排；用 grid 的 minmax(0,…)
+   保证永不超出容器宽度（旧版 flex + nowrap + 固定 120px 输入框在手机上必然溢出）。 */
+.port-fields { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: end; min-width: 0; }
 .port-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .port-field-label { font-size: 13px; color: var(--md-on-surface-variant, #555); }
-.port-suggest-btn { min-width: 0; }
-.guide-actions { margin-top: 2px; padding: 0 8px; justify-content: flex-start; }
+.port-suggest-btn, .port-save-btn { min-width: 0; width: 100%; }
+/* 「自动填充」保留原有圆角与边框样式，只把配色改成与「保存并应用」一致。
+   tonal 基类是 space-between（给左文字右图标的下拉按钮用），这里改成居中，
+   让图标+文字与旁边 filled 的「保存并应用」一样居中对齐。 */
+.port-suggest-btn.sl-button-tonal {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  border-color: var(--md-primary);
+  justify-content: center;
+}
+/* 引导按钮靠卡片右下角，底部/右侧留出与标题一致的 18px，避免与卡片下边缘线重合 */
+.guide-actions { margin-top: 6px; padding: 0 18px 16px; justify-content: flex-end; }
+/* 与「保存并应用」一致：8px 圆角（默认 filled 是全圆角药丸形，form-body 内才被改成 8px） */
+.guide-actions :deep(.sl-button-filled) { border-radius: 8px; }
 .field-actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
 .field-help { font-size: 12px; color: var(--md-on-surface-variant, #666); margin: 8px 0 0; line-height: 1.5; }
 .field-error { font-size: 13px; color: #d32f2f; margin: 8px 0 0; }
 
-/* 窄屏（手机）：「自动填充」换到第二行整行显示，两个端口输入框并排占满宽度。
-   三者强行一排会把「设备」子页面撑出横向滚动条。 */
+/* 窄屏（手机）：两个端口输入框一行，两个按钮紧随其后并排一行，避免横向滚动。 */
 @media (max-width: 599px) {
   .port-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .port-suggest-btn { grid-column: 1 / -1; }
 }
 </style>

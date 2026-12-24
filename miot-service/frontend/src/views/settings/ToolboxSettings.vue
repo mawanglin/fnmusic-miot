@@ -1,20 +1,18 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { ref } from 'vue';
 import SectionCard from '../../ui/SectionCard.vue';
 import SettingRow from '../../ui/SettingRow.vue';
 import SlButton from '../../ui/SlButton.vue';
 import SlInput from '../../ui/SlInput.vue';
-import SlStatusChip from '../../ui/SlStatusChip.vue';
 import SlEmptyState from '../../ui/SlEmptyState.vue';
 import SlSwitch from '../../ui/SlSwitch.vue';
 import { hostPathPrefix } from '../../api';
-import { currentDevice, deviceName, messageOf, notify, playerCommand, saveConfig, state } from '../../store';
+import { currentDevice, messageOf, notify, playerCommand, saveConfig, state } from '../../store';
+
+const appVersion = __APP_VERSION__;
 
 const url = ref('https://lhttp.qtfm.cn/live/4915/64k.mp3');
 const text = ref('');
-const targetLabel = computed(() =>
-  currentDevice.value ? deviceName(currentDevice.value) : '未选择设备',
-);
 async function sendUrl() {
   if (!url.value.trim()) return;
   try {
@@ -46,27 +44,52 @@ function setDebugLogEnabled(enabled: boolean): void {
   void saveConfig({ debug_log_enabled: enabled });
 }
 
-/** 导出控制层运行日志（服务端拼装文本，浏览器触发下载）。 */
+/** 服务端已拼好的日志下载到本地（桌面端行为）。 */
+function downloadLogFile(text: string, filename: string): void {
+  const blobUrl = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+}
+
+const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
+/**
+ * 导出控制层运行日志。
+ * - 手机端：让服务端把日志写到 NAS 应用配置文件夹，只弹提示引导去取。
+ *   手机 WebView 里 blob 下载会被拦、大量文本复制会卡顿，落盘最稳妥。
+ * - 桌面端：保持浏览器直接下载。
+ */
 async function exportDiagnostics(): Promise<void> {
   if (debugExporting.value) return;
   debugExporting.value = true;
   try {
     const token = window.SongloftPlugin?.getAuthToken?.() || '';
-    const resp = await fetch(`${hostPathPrefix()}/diagnostics/logs?lines=2000`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+
+    if (isMobile) {
+      const resp = await fetch(`${hostPathPrefix()}/diagnostics/logs/save?lines=2000`, {
+        method: 'POST',
+        headers,
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (!resp.ok || payload.success !== true) {
+        throw new Error(payload.error || `导出失败 (${resp.status})`);
+      }
+      notify(`日志已保存到配置文件夹：${payload.filename}`, 'success');
+      return;
+    }
+
+    const resp = await fetch(`${hostPathPrefix()}/diagnostics/logs?lines=2000`, { headers });
     if (!resp.ok) throw new Error(`导出失败 (${resp.status})`);
     const disposition = resp.headers.get('content-disposition') || '';
     const match = disposition.match(/filename="?([^";]+)"?/i);
     const filename = match ? match[1] : `fnmusic-miot-diag-${Date.now()}.log`;
-    const blobUrl = URL.createObjectURL(await resp.blob());
-    const link = document.createElement('a');
-    link.href = blobUrl;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    downloadLogFile(await resp.text(), filename);
     notify('诊断日志已导出', 'success');
   } catch (error) {
     notify(messageOf(error), 'error');
@@ -77,22 +100,7 @@ async function exportDiagnostics(): Promise<void> {
 </script>
 
 <template>
-  <div class="toolbox-target-card">
-    <div>
-      <span class="settings-header-eyebrow">当前操作目标</span><strong>{{ targetLabel }}</strong
-      ><small>文字播报发送到这台设备；URL 播放会同步到它所在的设备分组。</small>
-    </div>
-    <SlStatusChip
-      :label="currentDevice ? '已就绪' : '不可用'"
-      :tone="currentDevice ? 'success' : 'warning'"
-      :icon="currentDevice ? 'speaker' : 'warning'"
-    />
-  </div>
-  <SectionCard
-    title="URL 播放"
-    icon="link"
-    description="将音频 URL 推送到当前选中的设备或设备分组。URL 必须能从音箱所在网络访问。"
-  >
+  <SectionCard title="URL 播放" icon="link">
     <div class="form-body">
       <div class="inline-fields">
         <SlInput
@@ -105,11 +113,7 @@ async function exportDiagnostics(): Promise<void> {
       </div>
     </div>
   </SectionCard>
-  <SectionCard
-    title="文字播报"
-    icon="record_voice_over"
-    description="使用当前设备的 TTS 播报文字。"
-  >
+  <SectionCard title="文字播报" icon="record_voice_over">
     <div class="form-body">
       <div class="inline-fields">
         <SlInput
@@ -127,16 +131,8 @@ async function exportDiagnostics(): Promise<void> {
       </div>
     </div>
   </SectionCard>
-  <SectionCard title="操作结果" icon="terminal">
+  <SectionCard class="toolbox-log-card" title="操作结果" icon="terminal">
     <div class="form-body">
-      <div class="field-actions">
-        <SlButton
-          variant="text"
-          label="清空记录"
-          icon="delete_sweep"
-          @click="state.operationLog = []"
-        />
-      </div>
       <div v-for="item in state.operationLog" :key="item.id" class="list-item">
         <div class="list-item-copy">
           <strong class="list-item-title" :title="item.ttsText || item.message">{{
@@ -163,39 +159,50 @@ async function exportDiagnostics(): Promise<void> {
         v-if="!state.operationLog.length"
         compact
         title="暂无操作记录"
-        description="文字播报结果和操作失败信息会显示在这里。"
-        icon="terminal"
+        class="toolbox-empty-state"
       />
+      <div class="field-actions toolbox-log-actions">
+        <SlButton
+          variant="text"
+          label="清空记录"
+          icon="delete_sweep"
+          @click="state.operationLog = []"
+        />
+      </div>
     </div>
   </SectionCard>
-  <SectionCard
-    title="调试与诊断"
-    icon="bug_report"
-    description="遇到 bug 时：先打开调试日志 → 复现问题（记下大概时间）→ 导出日志发给开发者。"
-  >
-    <div class="form-body">
-      <SettingRow
-        title="全局调试日志"
-        subtitle="开启后控制层输出音箱推流访问日志与会话轮询诊断日志；日常使用建议关闭"
-      >
+  <SectionCard title="调试与诊断" icon="bug_report" class="toolbox-debug-card">
+    <template #actions>
+      <span class="header-switch" title="全局调试日志">
         <SlSwitch
           aria-label="全局调试日志"
           :model-value="state.config.debug_log_enabled"
           @update:model-value="setDebugLogEnabled"
         />
-      </SettingRow>
-      <div class="field-actions">
-        <SlButton
-          variant="outlined"
-          label="导出诊断日志"
-          icon="download"
-          :disabled="debugExporting"
-          @click="exportDiagnostics"
-        />
+      </span>
+    </template>
+    <div class="form-body">
+      <div class="toolbox-export-row">
+        <p class="field-help toolbox-export-hint">
+          遇到BUG，先打开开关，再复现BUG，再导出日志。
+        </p>
+        <div class="field-actions toolbox-export-actions">
+          <SlButton
+            variant="outlined"
+            label="导出日志"
+            icon="download"
+            :disabled="debugExporting"
+            @click="exportDiagnostics"
+          />
+        </div>
       </div>
-      <p class="field-help">
-        导出内容为控制层与控制台网关最近 2000 行运行日志及版本信息；日志中可能包含设备或账号 ID，请仅提供给开发者用于排查。
-      </p>
     </div>
   </SectionCard>
+  <div class="toolbox-version">v{{ appVersion }}</div>
 </template>
+
+<style scoped>
+/* 「调试与诊断」总开关移到标题栏右侧 */
+.toolbox-debug-card :deep(.section-heading-actions) { margin-left: auto; }
+.header-switch { display: inline-flex; align-items: center; }
+</style>

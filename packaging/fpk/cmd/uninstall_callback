@@ -1,32 +1,34 @@
 #!/bin/bash
-# 卸载后：按用户在卸载向导里的选择处理应用数据。
-#   fnmusic_keep_data=true（默认，向导变量缺失时也按保留）：数据留在 appdata，重装后沿用
-#   fnmusic_keep_data=false：彻底删除运行数据（小米账号登录、storage.json、令牌、日志）
-# 只会删除本应用自己的数据目录；飞牛音乐的任何数据都不碰。
+# 卸载后：仅在向导明确选择「删除数据」时清理 appdata 与自动保留副本。
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SELF_DIR}/_common"
 
-if [ "${fnmusic_keep_data:-true}" != "false" ]; then
-    echo "[fnmusic-miot] 卸载：已保留应用数据 ${MIOT_DATA_ROOT}" >> "${FNMUSIC_MIOT_DURABLE_LOG}" 2>/dev/null || true
+DELETE_DATA="${wizard_delete_data:-false}"
+if [ "${DELETE_DATA}" != "true" ]; then
+    echo "[fnmusic-miot] 卸载完成：配置与运行数据已保留（${MIOT_APPDATA_ROOT}、${MIOT_DATA_ROOT}）" >> "${FNMUSIC_MIOT_LOG}"
     exit 0
 fi
 
-# 安全检查：只允许删除形如 …/@appdata/fnmusic-miot/var 的目录，防止变量异常时误删。
-case "${MIOT_DATA_ROOT}" in
-    */@appdata/fnmusic-miot/var) ;;
-    *)
-        echo "[fnmusic-miot] 拒绝删除异常路径：${MIOT_DATA_ROOT}" >> "${FNMUSIC_MIOT_DURABLE_LOG}" 2>/dev/null || true
-        exit 0
-        ;;
-esac
-
-rm -rf -- "${MIOT_DATA_ROOT}" 2>/dev/null || true
-rm -f -- "${FNMUSIC_MIOT_LOG}" 2>/dev/null || true
-# 旧版卸载时会额外复制一份数据到 <卷>/fnmusic-miot-data，选择彻底删除时一并清掉。
-for d in /vol[0-9]*/fnmusic-miot-data; do
-    [ -d "${d}" ] && rm -rf -- "${d}" 2>/dev/null || true
+# 只清理本应用自己的三处：appdata/var、appdata/.env、卸载时自动生成的 keep 副本。
+# /vol1/fnmusic-miot-backup/ 是人工备份目录，绝不触碰。
+KEEP_DIR="$(fnmusic_miot_keep_dir)"
+for target in "${MIOT_DATA_ROOT}" "${MIOT_ENV_FILE}" "${KEEP_DIR}"; do
+    [ -n "${target}" ] || continue
+    case "${target}" in
+        "/"|"/vol1"|"/vol1/@appdata"|"/vol1/@appcenter"|"${MIOT_APPDATA_ROOT}")
+            echo "[fnmusic-miot] 拒绝清理高风险目录：${target}" >> "${FNMUSIC_MIOT_LOG}"
+            continue
+            ;;
+    esac
+    if [ -d "${target}" ]; then
+        rm -rf -- "${target}" 2>/dev/null || true
+        echo "[fnmusic-miot] 已删除目录：${target}" >> "${FNMUSIC_MIOT_LOG}"
+    elif [ -f "${target}" ]; then
+        rm -f -- "${target}" 2>/dev/null || true
+        echo "[fnmusic-miot] 已删除文件：${target}" >> "${FNMUSIC_MIOT_LOG}"
+    fi
 done
-echo "[fnmusic-miot] 卸载：已按选择彻底删除应用数据" >> "${FNMUSIC_MIOT_DURABLE_LOG}" 2>/dev/null || true
+
 exit 0

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// fnmusic-miot 原生运行时入口（systemd Type=simple 的唯一前台进程）。
+// fnmusic-miot 原生运行时入口（run-as=package，由 cmd/main 用 PID 托管）。
 //
 // 替代容器版里的 supervisord + entrypoint.sh：拉起两个子进程并守护，
 // 子进程意外退出则退避重启；收到 SIGTERM 时按顺序优雅关闭。
 //   · miot      —— 控制层（miot-service/host/index.mjs，监听 MIOT_PORT）
 //   · console   —— 控制台网关（nodeconsole/server.mjs，监听 FNMUSIC_MIOT_CONSOLE_PORT + 桌面 socket）
 //
-// 日志：子进程输出加名前缀转 stdout（由 systemd/journald 收集），同时追加到
-// <repo>/miot-data/logs/<name>.log（单文件超过 5 MB 轮转一份 .1）。
+// 日志：子进程输出加名前缀转 stdout（由 cmd/main 重定向到应用日志），同时追加到
+// <data-root>/logs/<name>.log（单文件超过 5 MB 轮转一份 .1）。
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -15,7 +15,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const ENV_FILE = path.join(ROOT, '.env');
+// 正式部署由 cmd/main 注入 MIOT_ENV_FILE，指向 appdata 下的持久 .env；
+// 仅手工运行时才回退到仓库目录，便于本地开发。
+const ENV_FILE = process.env.MIOT_ENV_FILE || path.join(ROOT, '.env');
 const LOG_MAX = 5 * 1024 * 1024;
 
 function loadEnvFile(file) {
@@ -47,22 +49,25 @@ const APPDIR = path.dirname(ROOT);
 // 安装脚本会把四个端口键一并对齐；这里再兜一层：只改了 MIOT_PORT 时，
 // 发布端口与网关反代端口自动跟随，避免控制层与控制台对不上。
 const controlPort = process.env.MIOT_PORT || '8775';
+// 只绑具体地址：控制层绑 NAS LAN IP（音箱回访必需），控制台只绑回环。
+// 安装脚本会把这两个地址写进 .env，这里仅为手工运行时兜底。
+const bindIp = process.env.FNMUSIC_NAS_IP || '127.0.0.1';
 const defaults = {
-  MIOT_HOST: '0.0.0.0',
+  MIOT_HOST: bindIp,
   MIOT_PORT: controlPort,
   MIOT_PUBLIC_PORT: controlPort,
-  MIOT_UPSTREAM_HOST: '127.0.0.1',
+  MIOT_UPSTREAM_HOST: bindIp,
   MIOT_UPSTREAM_PORT: controlPort,
+  FNMUSIC_MIOT_CONSOLE_HOST: '127.0.0.1',
   FNMUSIC_MIOT_CONSOLE_PORT: '8776',
   MIOT_DATA_DIR: DATA_DIR,
   FNMUSIC_MIOT_SOCKET: path.join(APPDIR, 'fnmusic-miot.sock'),
-  FNMUSIC_DB_PATH: '/usr/local/apps/@appdata/trim.music/db/music.db',
 };
 for (const [k, v] of Object.entries(defaults)) {
   if (!process.env[k]) process.env[k] = v;
 }
 
-// 子进程 PATH 必须能找到 python3（token 解析脚本）与 ffprobe 等宿主工具。
+// 子进程 PATH 需能找到 ffprobe 等宿主工具。
 process.env.PATH = process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 // 随包依赖（node / python3 / ffmpeg / ffprobe）在 <appdir>/opt/bin：放进 PATH 最前，
 // 并给 ffmpeg/ffprobe 兜底默认值（.env 显式配置优先）。非随包的源码运行不受影响。

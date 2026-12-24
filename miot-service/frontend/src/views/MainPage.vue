@@ -13,7 +13,7 @@ import SlSelect from '../ui/SlSelect.vue';
 import SlEmptyState from '../ui/SlEmptyState.vue';
 import { openSelect } from '../ui/selectState';
 import { navigation, openPage } from '../runtime';
-import { confirmAction, currentDevice, deviceName, lastPlayedSong, messageOf, playlistLabel, playSong, refreshAll, removeSongFromPlaylist, resumePlaylist, selectPlaylist, state, visibleSongs } from '../store';
+import { confirmAction, currentDevice, deviceName, ensureLibrarySongs, lastPlayedSong, messageOf, notify, playlistLabel, playSong, refreshAll, removeSongFromPlaylist, searchIsGlobal, selectPlaylist, state, visibleSongs } from '../store';
 import type { SelectOption, Song } from '../types';
 import { computeSetupGuide } from '../setupGuide';
 
@@ -32,19 +32,6 @@ function openSetupGuide(): void {
 }
 const fnmusicDown = computed(() => state.fnmusic.checked && !state.fnmusic.reachable);
 const noServerHint = computed(() => !state.config.server_host || state.config.server_host_status === 'loopback');
-// 有进度记录 + 有设备才给「继续播放」。歌曲列表未必已加载完（歌名靠它取），
-// 所以只用 playlistProgress 判断能不能续播，歌名有就显示在 title 里。
-const canResume = computed(() => {
-  if (!state.selectedPlaylistId || !currentDevice.value) return false;
-  if (!state.playlistProgress?.song_id) return false;
-  // 音箱此刻正播/正暂停在这个歌单上就不给「继续」：那一按等于把当前这首从头重放
-  const onThisPlaylist = String(state.player.playlist_id ?? '') === state.selectedPlaylistId;
-  return !(onThisPlaylist && (state.player.state === 'playing' || state.player.state === 'paused'));
-});
-const resumeTitle = computed(() => {
-  const song = lastPlayedSong.value;
-  return song ? `从上次播放的《${song.title || '未知歌曲'}》继续` : '从上次播放的那首继续';
-});
 const listMeasureRetries = 6;
 let listMeasureTimer: ReturnType<typeof setTimeout> | null = null;
 let locateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -282,15 +269,33 @@ function openDevicePicker() {
   navigation.devicePickerOpen = true;
 }
 async function play(song: Song, index: number) {
+  // 点当前正在播放（含暂停）的歌：重新下发 /player/play 会从头开始，
+  // 改为直接展开播放器，接着听、在播放器里控制进度。
+  if (state.player.current_song?.id === song.id) {
+    openPage('player');
+    return;
+  }
   try { await playSong(song, index); } catch (error) { /* store already presents the error */ notifyLocal(error); }
 }
 // 临时歌单（id<0，语音"播放歌手X"生成的一次性队列）不允许"删除"：它本来就不落库，
 // 用户想要的语义只对真实歌单成立。songRemovable 也据此隐藏 SongRow 的按钮。
 const songRemovable = computed(() => {
+  // 搜索态显示的是整个本地库的结果，不是当前歌单成员；此时"从歌单删除"语义不符，隐藏删除按钮。
+  if (searchIsGlobal.value) return false;
   const id = Number(state.selectedPlaylistId);
   return Number.isFinite(id) && id > 0;
 });
+
+// 搜索关键词时懒加载全库，供上方列表跨歌单匹配。
+watch(() => state.songSearch, (v) => {
+  if (String(v || '').trim()) void ensureLibrarySongs();
+});
 async function removeSong(song: Song) {
+  // 在线音源由扩展提供、飞牛接口不支持删除：直接红底提示，不弹确认框也不发请求。
+  if (song.is_online) {
+    notify('在线歌单由音乐扩展提供，不支持删除歌曲', 'error');
+    return;
+  }
   const result = await confirmAction(
     '从歌单删除',
     `确定从当前歌单删除《${song.title || '未知歌曲'}》吗？`,
@@ -300,9 +305,6 @@ async function removeSong(song: Song) {
   );
   if (!result.confirmed) return;
   try { await removeSongFromPlaylist(song, { fromLibrary: result.checked }); } catch (error) { notifyLocal(error); }
-}
-async function resume() {
-  try { await resumePlaylist(); } catch (error) { /* store already presents the error */ notifyLocal(error); }
 }
 function notifyLocal(error: unknown) { console.warn('[miot] play failed', messageOf(error)); }
 /**
@@ -338,8 +340,31 @@ function scrollToIndex(index: number, attempt = 0): void {
     }, 48);
   });
 }
-function locateCurrentSong() {
-  const currentIndex = visibleSongs.value.findIndex((song) => song.id === state.player.current_song?.id);
+async function locateCurrentSong() {
+  // 有正在播放的歌就定位它；没有则退而求其次，定位当前歌单里上次播到的那首，
+  // 让按钮在「播放器空闲」时也有明确用途，而不是静默无反应。
+  const current = state.player.current_song || lastPlayedSong.value;
+  if (!current) return;
+  // 当前播放可能来自别的歌单：先按播放器上报的 playlist_id / playlist_name
+  // 找到它所属的歌单并切过去（与初次进入时的选单口径保持一致）。降级到
+  // lastPlayedSong 时它本就属于当前歌单，不需要切单。
+  if (state.player.current_song) {
+    const statusPlaylistId = state.player.playlist_id;
+    const matchedById = statusPlaylistId === undefined || statusPlaylistId === null
+      ? undefined
+      : state.playlists.find((playlist) => String(playlist.id) === String(statusPlaylistId));
+    const target = matchedById || (
+      state.player.playlist_name
+        ? state.playlists.find((playlist) => playlist.name === state.player.playlist_name)
+        : undefined
+    );
+    if (target && String(target.id) !== state.selectedPlaylistId) {
+      await selectPlaylist(String(target.id));
+    }
+  }
+  // selectPlaylist 已等歌曲加载完；再等一帧让列表渲染出来，然后滚到那首歌。
+  await nextTick();
+  const currentIndex = visibleSongs.value.findIndex((song) => song.id === current.id);
   if (currentIndex < 0) return;
   if (locateTimer) clearTimeout(locateTimer);
   scrollToIndex(currentIndex);
@@ -377,7 +402,7 @@ onUnmounted(() => {
 <template>
   <div class="miot-main-appbar">
     <div class="miot-main-appbar-inner">
-      <AppBar title="Miot小爱音箱" :subtitle="state.deviceConnecting ? '正在连接音箱…' : currentDevice ? `${deviceName(currentDevice)} · ${state.player.is_playing ? '播放中' : '待机'}` : '请选择播放设备'">
+      <AppBar title="Miotunes" :subtitle="state.deviceConnecting ? '正在连接音箱…' : currentDevice ? `${deviceName(currentDevice)} · ${state.player.is_playing ? '播放中' : '待机'}` : '请选择播放设备'">
         <SlButton variant="icon" icon="speaker_group" title="选择设备" @click="openDevicePicker" />
         <SlButton variant="icon" icon="refresh" title="刷新" :disabled="state.refreshing" @click="refreshAll" />
         <SlButton variant="icon" icon="settings" title="设置" @click="openPage('settings')" />
@@ -417,23 +442,14 @@ onUnmounted(() => {
       <div class="toolbar-field">
         <SlSelect leading-icon="queue_music" :model-value="state.selectedPlaylistId" :options="playlistOptions" placeholder="选择播放歌单" allow-empty searchable search-placeholder="搜索歌单" aria-label="选择歌单" @update:model-value="onPlaylist" />
       </div>
-      <!-- 有上次播放记录才出现：从这个歌单自己的进度接着播，不受中间切过别的歌单影响 -->
-      <SlButton
-        v-if="canResume"
-        variant="tonal"
-        icon="play_arrow"
-        label="继续播放"
-        :disabled="state.playerBusy"
-        :title="resumeTitle"
-        @click="resume"
-      />
+      <!-- 定位当前播放：接替原「继续播放」按钮位置，注入层会把它排到歌单框之前 -->
+      <SlButton variant="icon" icon="focus" title="定位当前播放" @click="locateCurrentSong" />
     </div>
 
     <div v-if="state.selectedPlaylistId" class="search-bar">
       <SlIcon name="search" :size="20" />
       <SlInput :model-value="state.songSearch" aria-label="搜索歌曲" placeholder="搜索歌曲、艺术家或专辑" @update:model-value="(v) => { state.songSearch = v; }" />
       <SlButton v-if="state.songSearch" variant="icon" icon="close" title="清除搜索" @click="state.songSearch = ''" />
-      <SlButton variant="icon" icon="my_location" title="定位当前播放" @click="locateCurrentSong" />
     </div>
 
     <!-- 虚拟列表：两个占位条常驻（高度为 0 时也不摘掉），保持列表子节点结构稳定，
@@ -457,7 +473,10 @@ onUnmounted(() => {
           <div class="song-list-spacer" :style="{ height: `${leadSpacerHeight}px` }"></div>
           <SongRow v-for="(song, index) in renderedSongs" :key="song.id" :song="song" :index="windowStart + index" :removable="songRemovable" @play="play" @remove="removeSong" />
           <div class="song-list-spacer" :style="{ height: `${tailSpacerHeight}px` }"></div>
-          <div v-if="totalSongs === 0" class="song-list-empty">没有匹配的歌曲</div>
+          <div v-if="totalSongs === 0" class="song-list-empty" :class="{ 'song-empty-searching': !!state.songSearch }">
+            <span class="song-empty-local">没有匹配的歌曲</span>
+            <span class="song-empty-online">没有匹配的在线歌曲，需安装<a class="song-empty-ext-link" href="https://github.com/javycoder/fnos_music_ext" target="_blank" rel="noopener noreferrer">飞牛音乐扩展</a>或更换音源</span>
+          </div>
         </SlListView>
         <!-- 20 首以内没必要出滚动条，短列表用原生滚动更自然 -->
         <MiotScrollbar

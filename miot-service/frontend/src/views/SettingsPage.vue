@@ -43,7 +43,7 @@ function categorySubtitle(category: (typeof categories)[number]): string {
     return state.config.conversation_monitor_enabled ? '监听运行中 · 口令与智能搜索' : category.subtitle;
   }
   if (category.id === 'schedule') {
-    return state.schedules.length ? `${state.schedules.length} 个任务 · ${state.config.scheduled_tasks_enabled ? '已启用' : '已暂停'}` : category.subtitle;
+    return state.schedules.length ? `${state.schedules.length} 个任务 · ${state.schedules.some((task) => task.enabled) ? '有启用任务' : '全部暂停'}` : category.subtitle;
   }
   if (category.id === 'toolbox' && state.operationLog.length) {
     return `${state.operationLog.length} 条最近操作结果`;
@@ -60,12 +60,14 @@ function categoryStatus(category: (typeof categories)[number]): { label: string;
     return state.fnmusic.reachable ? { label: '已连接', tone: 'success' } : { label: '连接失败', tone: 'warning' };
   }
   if (category.id === 'voice') return { label: state.config.conversation_monitor_enabled ? '运行中' : '未启用', tone: state.config.conversation_monitor_enabled ? 'success' : 'neutral' };
-  if (category.id === 'schedule') return { label: state.config.scheduled_tasks_enabled ? '已启用' : '已暂停', tone: state.config.scheduled_tasks_enabled ? 'success' : 'neutral' };
+  if (category.id === 'schedule') {
+    const anyEnabled = state.schedules.some((task) => task.enabled);
+    return { label: anyEnabled ? '有启用任务' : '全部暂停', tone: anyEnabled ? 'success' : 'neutral' };
+  }
   if (category.id === 'device' && state.portSetupPending) return { label: '待设置', tone: 'warning' };
   return null;
 }
-const showMobileMenu = computed(() => isNarrow.value && !navigation.settingsCategory);
-const appbarTitle = computed(() => isNarrow.value && navigation.settingsCategory ? currentCategory.value.title : '设置');
+const appbarTitle = computed(() => isNarrow.value ? currentCategory.value.title : '设置');
 const settingsBody = ref<HTMLElement | null>(null);
 const settingsContent = ref<HTMLElement | null>(null);
 const mobileMenu = ref<HTMLElement | null>(null);
@@ -84,10 +86,14 @@ function setCategory(id: string) {
   void nextTick(resetSettingsViewport);
 }
 function close() { resetSettingsViewport(); navigation.settingsCategory = ''; closePage(); }
+function bottomTabLabel(category: (typeof categories)[number]): string {
+  if (category.id === 'ai') return 'AI';
+  if (category.id === 'toolbox') return '工具';
+  return category.title;
+}
 function back() {
   resetSettingsViewport();
-  if (isNarrow.value && navigation.settingsCategory) navigation.settingsCategory = '';
-  else closePage();
+  closePage();
 }
 function updateWidth() { isNarrow.value = window.innerWidth < 600; }
 onMounted(() => window.addEventListener('resize', updateWidth));
@@ -99,23 +105,18 @@ onUnmounted(() => window.removeEventListener('resize', updateWidth));
     <div class="settings-appbar-shell">
       <div class="settings-appbar-inner">
         <AppBar :title="appbarTitle" back @back="back">
-          <SlStatusChip v-if="state.configSaving" label="保存中" tone="info" icon="save" />
           <span class="settings-version" :title="`版本 v${appVersion}`">v{{ appVersion }}</span>
         </AppBar>
       </div>
     </div>
     <div ref="settingsBody" class="settings-scroll-body">
     <div class="settings-shell">
-      <div v-if="showMobileMenu" ref="mobileMenu" class="settings-mobile-menu">
-        <button v-for="category in categories" :key="category.id" class="settings-nav-item" @click="setCategory(category.id)">
-          <span class="settings-nav-icon"><SlIcon :name="category.icon" :size="20" /></span>
-          <span class="settings-nav-copy"><strong class="settings-nav-title">{{ category.title }}</strong><small class="settings-nav-subtitle">{{ categorySubtitle(category) }}</small></span>
-          <SlStatusChip v-if="categoryStatus(category)" :label="categoryStatus(category)!.label" :tone="categoryStatus(category)!.tone" />
-          <SlIcon name="chevron_right" :size="20" />
-        </button>
-      </div>
-      <div v-else class="settings-layout">
+      <div class="settings-layout">
         <nav class="settings-nav" aria-label="设置分类">
+          <button class="settings-nav-home" @click="close">
+            <span class="settings-nav-home-icon"><SlIcon name="arrow_back" :size="18" /></span>
+            <span>返回主页</span>
+          </button>
           <button v-for="category in categories" :key="category.id" class="settings-nav-item" :class="{ active: category.id === currentCategory.id }" @click="setCategory(category.id)">
             <span class="settings-nav-icon"><SlIcon :name="category.icon" :size="20" /></span>
             <span class="settings-nav-copy"><strong class="settings-nav-title">{{ category.title }}</strong><small class="settings-nav-subtitle">{{ categorySubtitle(category) }}</small></span>
@@ -136,6 +137,16 @@ onUnmounted(() => window.removeEventListener('resize', updateWidth));
       </div>
     </div>
     </div>
+    <nav v-if="isNarrow" class="settings-bottom-tabs" aria-label="设置分类">
+      <button class="settings-bottom-tab settings-bottom-tab-back" @click="close">
+        <span class="settings-bottom-tab-icon"><SlIcon name="queue_music" :size="26" /></span>
+        <span class="settings-bottom-tab-label">音乐</span>
+      </button>
+      <button v-for="category in categories" :key="category.id" class="settings-bottom-tab" :class="{ active: category.id === currentCategory.id }" @click="setCategory(category.id)">
+        <span class="settings-bottom-tab-icon"><SlIcon :name="category.icon" :size="22" /></span>
+        <span class="settings-bottom-tab-label">{{ bottomTabLabel(category) }}</span>
+      </button>
+    </nav>
   </div>
 </template>
 

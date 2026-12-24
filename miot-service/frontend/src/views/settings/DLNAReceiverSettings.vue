@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { get, put } from '../../api';
 import { messageOf, notify, state } from '../../store';
 import SectionCard from '../../ui/SectionCard.vue';
@@ -14,108 +14,138 @@ interface ReceiverStatus {
 }
 const form = reactive({ enabled: false, name: 'Miot 小爱音箱', base_url: '', enabled_ids: [] as string[] });
 const status = ref<ReceiverStatus | null>(null);
-const saving = ref(false);
-const error = ref('');
 let timer: ReturnType<typeof setTimeout> | null = null;
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let disposed = false;
-const label = computed(() => !status.value?.enabled ? '已关闭' : status.value.running ? `${status.value.receivers.filter(r => r.running).length} 个接收器已开启` : status.value.error ? '启动失败' : status.value.enabled_ids.length ? '暂无可运行的接收器' : '请为音箱或分组开启插件 DLNA');
-function playbackLabel(value: string): string { return ({ PLAYING: '播放中', PAUSED_PLAYBACK: '已暂停', STOPPED: '已停止', NO_MEDIA_PRESENT: '等待投放' } as Record<string, string>)[value] || value; }
-// 每个接收器的运行状态文案。原先逐项渲染在接收器说明下方（也就是「保存接收器设置」按钮之前），
-// 现在统一收到按钮后面显示；多个接收器时带上名称前缀，避免几条状态混在一起看不出归属。
+let revision = 0;
+let saveSeq = 0;
+// 只在写入成功后更新快照；轮询 refresh 不回写 form，不会被误判成改动。
+const snapshot = () => JSON.stringify([form.enabled, form.name, form.base_url, form.enabled_ids]);
+let lastSnapshot = '';
+let lastSavedEnabled: boolean | null = null;
+// 状态行只显示播放中/已暂停/已停止/不可用；NO_MEDIA_PRESENT、未运行等一律不显示。
+function playbackLabel(value: string): string { return ({ PLAYING: '播放中', PAUSED_PLAYBACK: '已暂停', STOPPED: '已停止' } as Record<string, string>)[value] || ''; }
 function receiverStateText(receiver: ReceiverStatus['receivers'][number]): string {
   if (receiver.running) return playbackLabel(receiver.state);
-  if (!receiver.enabled) return '插件入口已关闭';
-  if (!status.value?.enabled) return '总开关已关闭';
-  return receiver.available ? '未运行' : '不可用';
+  return receiver.available ? '' : '不可用';
 }
 const statusTexts = computed(() => {
   const receivers = status.value?.receivers || [];
   const many = receivers.length > 1;
-  return receivers.map((receiver) => many ? `${receiver.name}：${receiverStateText(receiver)}` : receiverStateText(receiver));
+  return receivers
+    .map((receiver) => {
+      const text = receiverStateText(receiver);
+      if (!text) return '';
+      return many ? `${receiver.name}：${text}` : text;
+    })
+    .filter(Boolean);
 });
-let revision = 0;
 async function refresh(initial = false) {
   const current = revision;
   try {
     const result = await get<ReceiverStatus>('/receiver/config');
     if (disposed || current !== revision) return;
     status.value = result;
-    error.value = result.error;
     if (initial) {
       form.enabled = result.enabled;
       form.enabled_ids = result.enabled_ids.slice();
       form.name = result.name;
       form.base_url = result.base_url || state.config.server_host;
-      lastSaved = snapshot();
-      lastEnabled = result.enabled;
+      lastSnapshot = snapshot();
+      lastSavedEnabled = result.enabled;
+      // 宿主不支持 DLNA 时改为气泡提示一次，不再在卡片里常驻红字。
+      if (!result.host_supported) notify('请升级 Miot 宿主以支持 DLNA 接收', 'warning');
     }
-  } catch (cause) { if (!disposed && current === revision) error.value = messageOf(cause); }
+  } catch { /* 5 秒轮询失败保持静默，避免连续弹气泡；保存失败的提示由 save() 负责 */ }
   if (!disposed && current === revision) timer = setTimeout(() => { void refresh(); }, 5000);
 }
 function selectReceiver(id: string, enabled: boolean): void {
   form.enabled_ids = enabled ? [...new Set([...form.enabled_ids, id])] : form.enabled_ids.filter(value => value !== id);
-  autoSave();
 }
-// 自动保存：开关立即保存，输入框在离开或回车时保存；串行执行，保存中又有改动就在结束后再存一次。
-let lastSaved = '', lastEnabled: boolean | null = null, pending = false;
-const snapshot = () => JSON.stringify({ enabled: form.enabled, name: form.name.trim(), base_url: form.base_url.trim(), enabled_ids: [...form.enabled_ids].sort() });
-function autoSave(): void {
-  if (!status.value || disposed) return;
-  if (saving.value) { pending = true; return; }
-  if (snapshot() === lastSaved) return;
-  void save().then(() => { if (pending) { pending = false; autoSave(); } });
+// 任一表单项变化都自动保存；文本输入 350ms 防抖，避免每敲一个字都打后端。
+function scheduleSave(): void {
+  if (disposed) return;
+  if (saveTimer !== null) clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { saveTimer = null; void save(); }, 350);
 }
 async function save() {
+  // 总开关与插件开关仍须一致，否则提示并中止，等用户改对后再自动保存。
+  if (!form.enabled && form.enabled_ids.length > 0) { notify('总开关未开启', 'warning'); return; }
+  if (form.enabled && form.enabled_ids.length === 0) { notify('插件入口未开启', 'warning'); return; }
+  const seq = ++saveSeq;
   revision++;
   if (timer !== null) clearTimeout(timer);
-  saving.value = true;
   try {
     const result = await put<ReceiverStatus>('/receiver/config', { ...form });
-    if (disposed) return;
+    if (disposed || seq !== saveSeq) return;
     status.value = result;
-    error.value = status.value.error;
-    lastSaved = snapshot();
-    notify(lastEnabled !== form.enabled ? (form.enabled ? 'DLNA 接收器已开启' : 'DLNA 接收器已关闭') : '设置已保存', 'success');
-    lastEnabled = form.enabled;
-  } catch (cause) { if (!disposed) { error.value = messageOf(cause); notify(error.value, 'error'); } }
-  finally { saving.value = false; if (!disposed) timer = setTimeout(() => { void refresh(); }, 5000); }
+    lastSnapshot = snapshot();
+    // 只在总开关真正翻转时提示；名称/地址/接收器开关静默保存。
+    if (lastSavedEnabled !== null && lastSavedEnabled !== form.enabled) {
+      notify(form.enabled ? 'DLNA 接收器已开启' : 'DLNA 接收器已关闭', 'success');
+    }
+    lastSavedEnabled = form.enabled;
+  } catch (cause) {
+    if (!disposed && seq === saveSeq) notify(messageOf(cause), 'error');
+  } finally {
+    if (!disposed && seq === saveSeq) timer = setTimeout(() => { void refresh(); }, 5000);
+  }
 }
+watch(snapshot, (value) => { if (value !== lastSnapshot) scheduleSave(); });
+// 接收器错误改为气泡提示：轮询发现新的错误文本时弹一次，不在卡片里显示。
+let lastReceiverErrors = '';
+watch(() => (status.value?.receivers || []).map((r) => `${r.id}:${r.error || ''}`).join('|'), (value) => {
+  for (const receiver of status.value?.receivers || []) {
+    if (receiver.error && !lastReceiverErrors.includes(`${receiver.id}:${receiver.error}`)) {
+      notify(`${receiver.name}：${receiver.error}`, 'error');
+    }
+  }
+  lastReceiverErrors = value;
+});
 onMounted(() => { void refresh(true); });
-onUnmounted(() => { disposed = true; if (timer !== null) clearTimeout(timer); });
+onUnmounted(() => {
+  disposed = true;
+  if (timer !== null) clearTimeout(timer);
+  if (saveTimer !== null) clearTimeout(saveTimer);
+});
 </script>
 
 <template>
-  <SectionCard title="DLNA 接收器" icon="speaker_group" description="按需为音箱或分组提供 DLNA 入口。原生支持 DLNA 的音箱可关闭插件入口，避免重复显示。">
-    <SettingRow title="插件 DLNA 总开关" :subtitle="label">
-      <SlSwitch :model-value="form.enabled" @update:model-value="form.enabled = $event; autoSave()" :disabled="saving || (!status?.host_supported && !form.enabled)" aria-label="启用 DLNA 接收器" />
+  <SectionCard class="dlna-card" title="DLNA 接收器" icon="cast">
+    <template #actions>
+      <span class="dlna-master-switch" title="插件 DLNA 总开关">
+        <SlSwitch v-model="form.enabled" :disabled="!status?.host_supported && !form.enabled" aria-label="插件 DLNA 总开关" />
+      </span>
+    </template>
+    <SettingRow title="接收器名称前缀">
+      <SlInput v-model="form.name" aria-label="DLNA 接收器名称" />
     </SettingRow>
-    <SettingRow title="接收器名称前缀" subtitle="在前缀后显示音箱或分组名称，便于在投放列表中区分。">
-      <SlInput v-model="form.name" aria-label="DLNA 接收器名称" @change="autoSave()" @submit="autoSave()" />
-    </SettingRow>
-    <SettingRow title="服务器局域网地址" subtitle="填写手机和音箱都能访问的 HTTP IPv4 地址，可包含部署子路径。">
-      <SlInput v-model="form.base_url" @change="autoSave()" @submit="autoSave()" placeholder="http://192.168.1.10:58091" aria-label="DLNA 服务器地址" />
+    <SettingRow title="服务器局域网地址">
+      <SlInput v-model="form.base_url" placeholder="http://192.168.1.10:58091" aria-label="DLNA 服务器地址" />
     </SettingRow>
     <div class="form-body">
-      <p v-if="status && !status.host_supported" role="alert">请升级 Miot 宿主以支持 DLNA 接收。</p>
-      <p v-if="error" role="alert">{{ error }}</p>
-      <p>新增音箱和分组默认关闭，逐项打开即可，改动会自动保存。分组成员不重复显示；分组需至少两台且全部成员已启用管理。独立音箱与分组的开关分别保存，退组后恢复音箱原来的选择。共用 Miot HTTP 端口和 UDP 1900，无需为每个音箱分配端口。</p>
       <p v-if="status && !status.receivers.length">暂无可用的音箱或分组，请先启用音箱管理。</p>
       <div v-for="receiver in status?.receivers || []" :key="receiver.id" class="receiver-status">
-        <SettingRow :title="receiver.name" subtitle="开关后立即生效；关闭插件入口不影响音箱的原生 DLNA。">
-          <SlSwitch :model-value="form.enabled_ids.includes(receiver.id)" :disabled="saving || !status?.host_supported || (!receiver.available && !form.enabled_ids.includes(receiver.id))" :aria-label="`为 ${receiver.name} 启用插件 DLNA`" @update:model-value="selectReceiver(receiver.id, $event)" />
+        <SettingRow :title="receiver.name">
+          <SlSwitch :model-value="form.enabled_ids.includes(receiver.id)" :disabled="!status?.host_supported || (!receiver.available && !form.enabled_ids.includes(receiver.id))" :aria-label="`为 ${receiver.name} 启用插件 DLNA`" @update:model-value="selectReceiver(receiver.id, $event)" />
         </SettingRow>
         <p v-if="receiver.group_id">分组 · {{ receiver.members.length }} 台音箱；进度和查询音量以首台音箱为参考。</p>
-        <p v-if="receiver.error" role="alert">{{ receiver.error }}</p>
       </div>
-      <div v-if="saving || statusTexts.length" class="receiver-save-row">
-        <span class="receiver-save-status" role="status">{{ saving ? '正在保存…' : statusTexts.join(' · ') }}</span>
-      </div>
+      <p v-if="statusTexts.length" class="receiver-save-status" role="status">{{ statusTexts.join(' · ') }}</p>
     </div>
   </SectionCard>
 </template>
 
 <style scoped>
-.receiver-save-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
-.receiver-save-row :deep(.sl-button) { flex: 0 0 auto; width: auto; }
-.receiver-save-status { min-width: 0; color: var(--md-on-surface-variant, #666); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+/* 总开关放到标题栏最右侧，与「设备分组」新建按钮同一套右对齐逻辑。 */
+.dlna-card :deep(.section-heading-actions) { margin-left: auto; }
+.dlna-master-switch { display: inline-flex; align-items: center; }
+/* 移除保存按钮后 form-body 底部原本由按钮占着，现在只剩内边距，看起来像多了一行空白。
+   收紧底部内边距；状态文字行只保留自身上间距，不再叠加 form-body 的空白。 */
+.dlna-card :deep(.form-body) { padding-bottom: 0; }
+/* form-body 底部内边距为 0，最后一个接收器行的 .setting-row 再画 1px 下边框，
+   会与卡片自身 1px 边框贴合成 2px，比其它三边粗。最后一个接收器行去掉这条线，
+   由卡片边框封底；若后面还有播放状态文字则该行不是 :last-child，分割线保留。 */
+.dlna-card :deep(.form-body > .receiver-status:last-child .setting-row) { border-bottom: 0; }
+.receiver-save-status { min-width: 0; margin-top: 0; padding-top: 8px; color: var(--md-on-surface-variant, #666); font-size: 13px; line-height: 1.5; text-align: right; overflow-wrap: anywhere; }
 </style>

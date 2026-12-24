@@ -3,9 +3,9 @@
 //
 // 职责与容器版完全一致：
 //   1. 监听 fnOS 桌面网关 socket（<应用目录>/fnmusic-miot.sock，mode 0666）与
-//      TCP 控制台端口（默认 8776，局域网直连），两者共用同一套路由；
+//      TCP 控制台端口（只绑 127.0.0.1，由 fnOS 网关转发），两者共用同一套路由；
 //   2. 网关转发进来的路径带 /app/fnmusic-miot 前缀，这里先剥掉；
-//   3. /health、/console 本地处理；其余全部反代给控制层（MIOT_UPSTREAM_PORT，默认 127.0.0.1:8775）
+//   3. /health、/console 本地处理；其余全部反代给控制层（MIOT_UPSTREAM_HOST:MIOT_UPSTREAM_PORT）
 //      并在服务端注入 Authorization，浏览器无需持有 token；
 //   4. WebSocket 握手用裸 socket 透传，token 同时放进 query 的 access_token；
 //   5. 面板 bundle 里写死的旧基路径 /app/fnmusic-ext/miot 改写成本应用前缀。
@@ -27,7 +27,8 @@ const PREFIX = '/app/fnmusic-miot';
 const UPSTREAM_HOST = process.env.MIOT_UPSTREAM_HOST || '127.0.0.1';
 const UPSTREAM_PORT = Number(process.env.MIOT_UPSTREAM_PORT || 8775);
 
-const TCP_HOST = process.env.FNMUSIC_MIOT_CONSOLE_HOST || '0.0.0.0';
+// 控制台网关由 fnOS 网关 socket 转发，TCP 端口只留给本机诊断，不对局域网开放。
+const TCP_HOST = process.env.FNMUSIC_MIOT_CONSOLE_HOST || '127.0.0.1';
 const TCP_PORT = Number(process.env.FNMUSIC_MIOT_CONSOLE_PORT || 8776);
 const SOCKET_PATH = (process.env.FNMUSIC_MIOT_SOCKET || '').trim();
 
@@ -44,6 +45,16 @@ const SAFE_HEADERS = new Set([
   'etag', 'last-modified', 'content-disposition', 'x-accel-buffering',
   'location',
 ]);
+
+// AI 接口的控制层等待上限是 30s；网关若也是 30s 会先掐断连接，
+// 把具体的 AI 超时/服务商错误吞成「音箱控制台不可达」。这里给 AI 路由
+// 多留 30s，让控制层先把明确错误返回给面板。普通接口仍保持原超时。
+const UPSTREAM_TIMEOUT_MS = 30000;
+const AI_UPSTREAM_TIMEOUT_MS = 60000;
+
+function proxyTimeoutMs(relPath) {
+  return /^\/(?:chat|voice-commands)(?:\/|$)/.test(relPath) ? AI_UPSTREAM_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS;
+}
 
 function log(msg) {
   console.log(`[console] ${msg}`);
@@ -146,8 +157,9 @@ function proxyHttp(req, res, relUrl) {
     headers,
   });
 
-  up.setTimeout(30000, () => {
-    up.destroy(new Error('上游 30s 无响应'));
+  const timeoutMs = proxyTimeoutMs(relPath);
+  up.setTimeout(timeoutMs, () => {
+    up.destroy(new Error(`上游 ${timeoutMs / 1000}s 无响应`));
   });
 
   up.on('response', (ur) => {

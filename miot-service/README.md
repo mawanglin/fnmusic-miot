@@ -55,8 +55,9 @@ npm run build:panel         # frontend npm install + vite build → static/
 ## 运行与端口
 
 原生部署由 `runtime/start.mjs` 拉起控制层（`host/index.mjs`）与控制台网关
-（`nodeconsole/server.mjs`）。端口写在已安装目录的 `.env`（安装脚本生成，
-升级时保留用户自定义值），**8775 / 8776 只是默认值**：
+（`nodeconsole/server.mjs`）。端口写在 `/vol1/@appdata/fnmusic-miot/.env`
+（安装脚本生成，`cmd/main` 通过 `MIOT_ENV_FILE` 注入；升级与卸载重装均保留用户自定义值），
+**8775 / 8776 只是默认值**：
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -87,8 +88,8 @@ npm run build:panel         # frontend npm install + vite build → static/
 | `FNMUSIC_NAS_IP` | — | NAS 局域网 IP |
 | `FNMUSIC_BASE_URL` | `http://127.0.0.1:<网关端口>` | 飞牛音乐网关；端口由 conf 探测 + 运行时自动发现（见下），**不要写死 6688** |
 | `FNMUSIC_GATEWAY_PORT` | conf 解析值（失败时 `6688`） | 未显式设 BASE_URL 时拼装用 |
-| `FNMUSIC_MUSIC_DB_DIR` | `/usr/local/apps/@appdata/trim.music/db` | compose 只读挂载为 `/fnmusic-db` |
-| `FNMUSIC_USERNAME` / `FNMUSIC_PASSWORD` | 回落 `FNMUSIC_IMPORT_*` | 有本地密码的账号才用得上（OAuth 账号见下） |
+| `FNMUSIC_MUSIC_DB_DIR` | `/usr/local/apps/@appdata/trim.music/db` | 飞牛音乐数据库目录（只读） |
+| `FNMUSIC_USERNAME` / `FNMUSIC_PASSWORD` | 回落 `FNMUSIC_IMPORT_*` | 可选；设置页账密授权为首选方式（见下） |
 | `FFMPEG_BIN` | `/usr/bin/ffmpeg` | 转码 |
 | `MIOT_MAX_TRANSCODES` | `2` | 并发转码上限 |
 
@@ -99,16 +100,14 @@ npm run build:panel         # frontend npm install + vite build → static/
 特征精确识别；命中后切换运行时基址，并且只在 `.env` 里的值是自动生成的回环/本机 IP 地址时
 写回（用户手填域名、反向代理、带路径地址不动）。conf 解析兼容 JSON / `key=value` / ini。
 安装脚本 `fnmusic_miot_env_setup` 同步做了 JSON-aware 解析与历史错误值纠正。
-`fnmusic_token.py --base` 由 `host/index.mjs` 显式传 `fn.baseUrl`，与 API 调用始终同一条链路。
 诊断导出（`GET /diagnostics/logs`）含「环境 / 网关发现」脱敏段，可直接看到配置值、
 conf 解析端口、LISTEN 端口数与最近一次自动发现结果；配置正确时应显示「未触发」，表示零扫描。
 
-**飞牛音乐鉴权（3.8.1 实测修正）**：fnOS 账号若由 NAS OAuth 创建（`music.db` 里
-`user.created_by='oauth'`），`/user/password-login` 恒返回 `code=120001`，账密这条路不可用。
-控制层改为调用 `scripts/fnmusic_token.py`：只读 `music.db`，逐个探测 `user_token` 里的
-`Cookie: music-token` 会话（优先 `is_auth_login=1`），挑出服务端认可的那条并缓存到
-`/data/miot/fnmusic-token`；遇到 401 / `120001` 会带 `--force` 重新挑选，令牌过期后自愈。
-`proxy/playlist_import.py` 也复用同一缓存文件，歌单导入不受影响。
+**飞牛音乐授权（本 fork：两种方式并存）**：
+1. 默认自动：应用以 root 运行，`scripts/fnmusic_token.py` 只读 `music.db`，挑出服务端认可的会话并缓存到应用数据目录的
+   `fnmusic-token`（0600），401 / `120001` 时重新挑选。升级后无需任何操作，OAuth 创建、没有密码的账号也能用。
+2. 备选：「设置 → 设备 → 连接飞牛音乐」用账号密码连接（上游方式），密码不落盘，写入同一个缓存。
+   注意「断开连接」只删缓存，下次请求仍会按方式 1 重新取得会话。
 
 ## 端点
 
@@ -169,7 +168,6 @@ debug 日志 `[MinaClient] playByUrl` 会打印 `hardware` / `useMusicAPI` / 两
 - 绝不设 `NODE_TLS_REJECT_UNAUTHORIZED=0` —— 同一进程还要连小米云，全局放宽会把公网请求的证书校验一起关掉。放宽范围严格限定在 `isLocalGatewayHost()` 判定的内网网关。
 - `resolveRedirectBase()` 在当前基址是内网直连、而 301 的 Location 写成域名时，**保留当前 host、只采纳协议与端口**，避免 DNS 不可达 / 证书域名不匹配；用户手填的域名 / 反向代理基址则完整采纳 Location。
 - `host/gateway.mjs` 的 `confPorts()` 读 `{"schema":{"http":{"port":…},"https":{"port":…}},"force_https":…}`；`probeBase()` 对同一端口先试 http 再试 https，因此「HTTP 端口仍在但 301」「HTTP 端口被完全关闭只留 HTTPS」两种实现都能命中。
-- `scripts/fnmusic_token.py` 对内网网关用 `ProxyHandler({})` 强制直连（环境里的 `HTTP_PROXY` 会把 `127.0.0.1` 请求发到代理导致超时），并用同一个放宽的 SSL context 覆盖重定向后的 HTTPS 连接。
 - 音箱回访地址 `MIOT_SERVER_HOST` 指向 miot 自己的控制层端口，不经飞牛 nginx，**不受强制 HTTPS 影响**。
 
 排查时导出诊断日志，看「环境 / 网关发现」段的 `证书策略` 与 `强制 HTTPS`：

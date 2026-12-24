@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import SectionCard from '../../ui/SectionCard.vue';
 import SettingRow from '../../ui/SettingRow.vue';
 import SlButton from '../../ui/SlButton.vue';
@@ -9,7 +9,6 @@ import SlSelect from '../../ui/SlSelect.vue';
 import SlSwitch from '../../ui/SlSwitch.vue';
 import VoiceSectionNav from './voice/VoiceSectionNav.vue';
 import { del, post, pluginWebSocketUrl } from '../../api';
-import { navigation } from '../../runtime';
 import {
   addWebhook,
   clearMemory,
@@ -17,7 +16,6 @@ import {
   deleteWebhook,
   loadConversationMessages,
   loadMemory,
-  loadSearchProviders,
   loadVoiceData,
   managedDevices,
   messageOf,
@@ -28,14 +26,14 @@ import {
   saveVoiceCommands,
   state,
 } from '../../store';
-import type { MemoryEntity, SearchSource, SelectOption, VoiceCommand } from '../../types';
+import type { MemoryEntity, SelectOption, VoiceCommand } from '../../types';
 
 const voicePanel = ref<VoicePanel>('listen');
 const voicePanels: Array<{ id: VoicePanel; title: string; subtitle: string; icon: string }> = [
-  { id: 'listen', title: '监听', subtitle: '对话与索引', icon: 'record_voice_over' },
+  { id: 'listen', title: '监听', subtitle: '对话与索引', icon: 'ear' },
   { id: 'commands', title: '口令', subtitle: '规则与测试', icon: 'mic' },
   { id: 'memory', title: '记忆', subtitle: '命中与歧义', icon: 'memory' },
-  { id: 'intelligence', title: '搜索', subtitle: '外部搜索源', icon: 'auto_awesome' },
+  { id: 'intelligence', title: '搜索', subtitle: '飞牛音乐搜索', icon: 'search' },
 ];
 
 type VoicePanel = 'listen' | 'commands' | 'memory' | 'intelligence';
@@ -94,124 +92,32 @@ const parameterLabels: Record<string, string> = {
   add: '收藏',
   remove: '取消收藏',
 };
-const searchPriorityOptions: SelectOption[] = [
-  { value: 'parallel', label: '并行搜索' },
-  { value: 'local_first', label: '本地优先' },
-  { value: 'external_first', label: '外部源优先' },
-];
-
-const appendPlaylistEnabled = computed(() => !!state.config.external_search_playlist_id);
-const playlistOptions = computed<SelectOption[]>(() =>
-  state.playlists.map((p) => ({ value: String(p.id), label: playlistLabel(p), searchText: p.name })),
-);
-
-function setAppendPlaylistEnabled(enabled: boolean): void {
-  if (!enabled) {
-    void saveConfig({ external_search_playlist_id: '' });
-  } else if (state.playlists.length) {
-    void saveConfig({ external_search_playlist_id: String(state.playlists[0].id) });
-  }
-}
-
-function setAppendPlaylistId(value: string): void {
-  void saveConfig({ external_search_playlist_id: value });
-}
 
 const pollInterval = ref(String(state.config.conversation_poll_interval));
 const maxIndex = ref(String(state.config.max_song_index));
 const maxMemory = ref(String(state.config.voice_memory_max_records));
-const externalSearchTimeout = ref(String(state.config.external_search_timeout));
+const webhookEnabled = ref(false);
 const webhookName = ref('');
 const webhookUrl = ref('');
-const commandInputs = reactive<Record<string, string>>({});
-const commandInputVersions = reactive<Record<string, number>>({});
+const webhookSaving = ref(false);
+const addingKeywordKey = ref<string | null>(null);
+const newKeyword = ref('');
 const commandSaving = ref(false);
 const commandTestQuery = ref('');
 const commandTestResult = ref('');
 const commandTestSuccess = ref(false);
 const commandTestBusy = ref(false);
-const sourceTestQuery = ref('');
-const sourceTestResult = ref('');
-const selectedProviderId = ref('');
-const newSourceName = ref('');
-const newSourceUrl = ref('');
-const newSourceToken = ref('');
-const sourceDrafts = reactive<Record<string, SearchSource>>({});
 const voiceCommandsExpanded = ref(false);
 const conversationMessagesExpanded = ref(false);
-const memoryExpanded = ref(false);
 const memoryLoaded = ref(false);
 const memoryLoading = ref(false);
 const expandedMemory = ref<string | null>(null);
 let conversationSocket: WebSocket | null = null;
 let conversationPoll: ReturnType<typeof setInterval> | null = null;
 
-function syncSourceDrafts(): void {
-  for (const source of Array.isArray(state.config.external_search_sources) ? state.config.external_search_sources : []) {
-    sourceDrafts[source.id] = { ...source };
-  }
-}
-
-function providerKey(provider: { id?: string; entry_path?: string; entryPath?: string; name: string }): string {
-  return String(provider.id || provider.entry_path || provider.entryPath || provider.name);
-}
-
-const showManualAdd = ref(false);
-
-/**
- * 快速选择已安装搜索源：选择即添加/启用，直达可用，无需再手动填表单点添加。
- * 幂等——按 URL 匹配已配置源：已存在则确保启用，不存在则新增一条启用状态的源。
- */
-async function applyProvider(providerId: string): Promise<void> {
-  if (!providerId) return;
-  const provider = state.searchProviders.find((item) => providerKey(item) === providerId);
-  if (!provider) return;
-  const url = (provider.url || '/api/search/topone').trim();
-  const displayName = provider.name || url;
-  const existing = state.config.external_search_sources.find((s) => (s.url || '').trim() === url);
-  try {
-    if (existing) {
-      if (!existing.enabled) {
-        const sources = state.config.external_search_sources.map((s) =>
-          s.id === existing.id ? { ...s, enabled: true } : s,
-        );
-        if (sourceDrafts[existing.id]) sourceDrafts[existing.id].enabled = true;
-        await saveConfig({ external_search_sources: sources });
-        notify(`已启用搜索源「${existing.name || displayName}」`, 'success');
-      } else {
-        notify(`搜索源「${existing.name || displayName}」已在配置中`, 'success');
-      }
-    } else {
-      const source: SearchSource = {
-        id: `src_${Date.now()}`,
-        name: displayName,
-        url,
-        token: '',
-        enabled: true,
-      };
-      const sources = [...state.config.external_search_sources, source];
-      sourceDrafts[source.id] = { ...source };
-      await saveConfig({ external_search_sources: sources });
-      notify(`已添加搜索源「${displayName}」`, 'success');
-    }
-  } catch { /* saveConfig presents the error */ }
-  selectedProviderId.value = '';
-}
-
-const selectableSearchProviders = computed(() => state.searchProviders);
-
-const searchProviderOptions = computed(() =>
-  selectableSearchProviders.value.map((provider) => ({
-    value: providerKey(provider),
-    label: provider.name,
-  })),
-);
-
-syncSourceDrafts();
-
 onMounted(async () => {
-  await Promise.all([loadVoiceData(), loadSearchProviders()]);
-  syncSourceDrafts();
+  await loadVoiceData();
+  await ensureMemoryLoaded();
   if (state.config.conversation_monitor_enabled) connectConversation();
 });
 onUnmounted(() => {
@@ -249,22 +155,52 @@ async function replaceCommand(index: number, update: (command: VoiceCommand) => 
   }
 }
 
-async function addKeyword(command: VoiceCommand, index: number): Promise<void> {
-  const key = commandKey(command, index);
-  const keyword = (commandInputs[key] || '').trim();
+async function addKeyword(command: VoiceCommand, index: number, raw: string): Promise<boolean> {
+  const keyword = raw.trim();
   if (!keyword) {
     notify('请输入口令词', 'warning');
-    return;
+    return false;
   }
   if (keywordsOf(command).includes(keyword)) {
     notify('口令词已存在', 'warning');
+    return false;
+  }
+  return replaceCommand(index, (item) => item.keywords = [...keywordsOf(item), keyword]);
+}
+
+function startAddKeyword(key: string): void {
+  if (commandSaving.value) return;
+  newKeyword.value = '';
+  addingKeywordKey.value = key;
+}
+
+function cancelAddKeyword(key: string): void {
+  if (addingKeywordKey.value !== key) return;
+  addingKeywordKey.value = null;
+  newKeyword.value = '';
+}
+
+async function commitAddKeyword(command: VoiceCommand, index: number): Promise<void> {
+  const key = commandKey(command, index);
+  // 保存中禁用输入框会再次触发 blur，这里挡掉重入，避免重复添加。
+  if (addingKeywordKey.value !== key || commandSaving.value) return;
+  const keyword = newKeyword.value.trim();
+  if (!keyword) {
+    cancelAddKeyword(key);
     return;
   }
-  if (await replaceCommand(index, (item) => item.keywords = [...keywordsOf(item), keyword])) {
-    commandInputs[key] = '';
-    commandInputVersions[key] = (commandInputVersions[key] || 0) + 1;
+  if (await addKeyword(command, index, keyword)) {
+    addingKeywordKey.value = null;
+    newKeyword.value = '';
   }
 }
+
+// 点「+」后立刻把焦点交给就地输入框，输入完回车即保存。
+const vKeywordFocus = {
+  mounted(el: HTMLInputElement) {
+    el.focus();
+  },
+};
 
 async function removeKeyword(command: VoiceCommand, index: number, keywordIndex: number): Promise<void> {
   if (keywordsOf(command).length <= 1) {
@@ -298,7 +234,6 @@ async function setConversationEnabled(enabled: boolean): Promise<void> {
     : {
       conversation_monitor_enabled: false,
       voice_command_enabled: false,
-      external_search_enabled: false,
       ai_config: { ...state.config.ai_config, enabled: false },
     };
   try {
@@ -316,18 +251,9 @@ async function setVoiceEnabled(enabled: boolean): Promise<void> {
     ? { voice_command_enabled: true }
     : {
       voice_command_enabled: false,
-      external_search_enabled: false,
       ai_config: { ...state.config.ai_config, enabled: false },
     };
   try { await saveConfig(patch); } catch { /* saveConfig presents the error */ }
-}
-
-async function setExternalSearchEnabled(enabled: boolean): Promise<void> {
-  if (enabled && !state.config.voice_command_enabled) {
-    notify('请先开启语音口令', 'warning');
-    return;
-  }
-  try { await saveConfig({ external_search_enabled: enabled }); } catch { /* saveConfig presents the error */ }
 }
 
 function setSwitch(key: keyof typeof state.config, value: boolean): void {
@@ -346,8 +272,39 @@ async function saveNumber(
   if (key === 'voice_memory_max_records') maxMemory.value = String(value);
   try {
     await saveConfig({ [key]: value });
-    if (key === 'voice_memory_max_records' && memoryExpanded.value) await ensureMemoryLoaded(true);
+    if (key === 'voice_memory_max_records') await ensureMemoryLoaded(true);
   } catch { /* saveConfig presents the error */ }
+}
+
+type SearchLimitKey = 'fnmusic_local_search_limit' | 'fnmusic_online_search_limit' | 'fnmusic_playlist_search_limit';
+const SEARCH_LIMIT_DEFAULTS: Record<SearchLimitKey, number> = {
+  fnmusic_local_search_limit: 500,
+  fnmusic_online_search_limit: 30,
+  fnmusic_playlist_search_limit: 50,
+};
+// SlInput 的 change 事件不带参数，必须用本地 v-model 拿输入值（与页面其它数字项一致）。
+const searchLimits = reactive<Record<SearchLimitKey, string>>({
+  fnmusic_local_search_limit: String(state.config.fnmusic_local_search_limit ?? 500),
+  fnmusic_online_search_limit: String(state.config.fnmusic_online_search_limit ?? 30),
+  fnmusic_playlist_search_limit: String(state.config.fnmusic_playlist_search_limit ?? 50),
+});
+watch(
+  () => [
+    state.config.fnmusic_local_search_limit,
+    state.config.fnmusic_online_search_limit,
+    state.config.fnmusic_playlist_search_limit,
+  ],
+  ([local, online, playlist]) => {
+    searchLimits.fnmusic_local_search_limit = String(local ?? 500);
+    searchLimits.fnmusic_online_search_limit = String(online ?? 30);
+    searchLimits.fnmusic_playlist_search_limit = String(playlist ?? 50);
+  },
+);
+
+async function saveSearchLimit(key: SearchLimitKey, raw: string, min: number, max: number): Promise<void> {
+  const value = Math.max(min, Math.min(max, Number.parseInt(raw, 10) || SEARCH_LIMIT_DEFAULTS[key]));
+  searchLimits[key] = String(value);
+  try { await saveConfig({ [key]: value }); } catch { /* saveConfig presents the error */ }
 }
 
 function connectConversation(): void {
@@ -405,22 +362,28 @@ async function ensureMemoryLoaded(force = false): Promise<void> {
   }
 }
 
-async function toggleMemoryExpanded(): Promise<void> {
-  memoryExpanded.value = !memoryExpanded.value;
-  if (memoryExpanded.value) {
-    await ensureMemoryLoaded();
-  }
+/* Webhook 与语音口令一致：回车或失焦即提交（Esc 取消），不做防抖。
+   URL 必填、名称可选；提交成功后清空两个输入框，方便继续添加下一条。 */
+function cancelHook(): void {
+  webhookName.value = '';
+  webhookUrl.value = '';
 }
 
 async function addHook(): Promise<void> {
-  if (!webhookUrl.value.trim()) return;
+  // 禁用输入框会再次触发 blur，这里挡掉重入，避免重复添加。
+  if (webhookSaving.value) return;
+  const url = webhookUrl.value.trim();
+  if (!url) return;
+  const name = webhookName.value.trim();
+  webhookSaving.value = true;
   try {
-    await addWebhook(webhookName.value.trim(), webhookUrl.value.trim());
-    webhookName.value = '';
-    webhookUrl.value = '';
+    await addWebhook(name, url);
+    cancelHook();
     notify('Webhook 已添加', 'success');
   } catch (error) {
     notify(messageOf(error), 'error');
+  } finally {
+    webhookSaving.value = false;
   }
 }
 
@@ -474,79 +437,6 @@ async function testCommand(): Promise<void> {
   }
 }
 
-async function addSource(): Promise<void> {
-  if (!newSourceUrl.value.trim()) {
-    notify('请填写接口 URL', 'warning');
-    return;
-  }
-  const source: SearchSource = {
-    id: `src_${Date.now()}`,
-    name: newSourceName.value.trim() || newSourceUrl.value.trim(),
-    url: newSourceUrl.value.trim(),
-    token: newSourceToken.value.trim(),
-    enabled: true,
-  };
-  const sources = [...state.config.external_search_sources, source];
-  sourceDrafts[source.id] = { ...source };
-  newSourceName.value = '';
-  newSourceUrl.value = '';
-  newSourceToken.value = '';
-  await saveConfig({ external_search_sources: sources });
-  showManualAdd.value = false;
-  notify(`已添加搜索源「${source.name}」`, 'success');
-}
-
-async function removeSource(id: string): Promise<void> {
-  const removed = state.config.external_search_sources.find((source) => source.id === id);
-  const sources = state.config.external_search_sources.filter((source) => source.id !== id);
-  delete sourceDrafts[id];
-  await saveConfig({ external_search_sources: sources });
-  if (removed) notify(`已移除搜索源「${removed.name || removed.url}」`, 'success');
-}
-
-// 自动保存：已配置源的输入框在离开或回车时保存，启用开关立即保存；内容没变不重复保存。
-async function saveSources(): Promise<void> {
-  const current = Array.isArray(state.config.external_search_sources) ? state.config.external_search_sources : [];
-  const sources = current.map((source) => ({ ...(sourceDrafts[source.id] || source) }));
-  if (JSON.stringify(sources) === JSON.stringify(current)) return;
-  await saveConfig({ external_search_sources: sources });
-}
-
-async function testSource(): Promise<void> {
-  if (!sourceTestQuery.value.trim()) return;
-  const source = state.config.external_search_sources.find((item) => item.enabled);
-  if (!source) {
-    sourceTestResult.value = '没有启用的搜索源';
-    return;
-  }
-  try {
-    let url = source.url;
-    if (!/^https?:\/\//i.test(url)) url = `${window.location.origin}${url}`;
-    const token = source.token.trim() || window.SongloftPlugin?.getAuthToken?.() || '';
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: token.startsWith('Bearer ') ? token : `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({ keyword: sourceTestQuery.value.trim(), quality: '320k' }),
-    });
-    sourceTestResult.value = JSON.stringify(await response.json(), null, 2);
-  } catch (error) {
-    sourceTestResult.value = messageOf(error);
-  }
-}
-
-async function refreshSearchProviders(): Promise<void> {
-  await loadSearchProviders();
-  if (selectedProviderId.value && !selectableSearchProviders.value.some((provider) => providerKey(provider) === selectedProviderId.value)) {
-    selectedProviderId.value = '';
-  }
-  notify(state.searchProviders.length
-    ? `已刷新，发现 ${state.searchProviders.length} 个已安装搜索源`
-    : '已刷新，暂未发现已安装搜索源', 'success');
-}
-
 function memoryAliases(entity: MemoryEntity): Array<{ id?: string; query?: string; alias?: string }> {
   return entity.aliases || entity.records || [];
 }
@@ -576,65 +466,71 @@ async function deleteMemoryRecord(id?: string): Promise<void> {
   <VoiceSectionNav v-model="voicePanel" :panels="voicePanels" />
 
   <div v-show="voicePanel === 'listen'" class="voice-panel" data-voice-panel="listen">
-  <SectionCard title="对话监听" icon="record_voice_over" description="监听已启用管理的音箱对话记录，并把语音内容交给语音引擎。">
-    <SettingRow title="启用对话监听" subtitle="关闭后会同时关闭语音口令、AI 分析和外部搜索">
-      <SlSwitch aria-label="启用对话监听" :model-value="state.config.conversation_monitor_enabled" @update:model-value="setConversationEnabled" />
-    </SettingRow>
-    <div class="form-body">
-      <div class="field-grid">
-        <div class="field">
-          <label class="field-label">轮询间隔（秒）</label>
-          <SlInput :model-value="pollInterval" type="number" @update:model-value="pollInterval = $event" @change="saveNumber('conversation_poll_interval', pollInterval, 1, 30)" />
-          <p class="field-help">默认 2 秒，可设 1～30 秒。无新对话时逐步延长到 5 秒，所设间隔超过 5 秒时保持该值；收到新对话后恢复所设间隔。</p>
-        </div>
-        <div class="field setting-field-control"><label class="field-label">调试日志</label><SlSwitch :model-value="state.config.debug_log_enabled" @update:model-value="setSwitch('debug_log_enabled', $event)" /></div>
-      </div>
-      <div v-if="state.config.conversation_monitor_enabled" class="status-panel status-panel-inset">
-        <div class="status-chips"><span class="chip chip-success">{{ conversationSocket ? 'WebSocket 已连接' : '轮询回落中' }}</span><span class="chip" :class="managedDevices.length ? 'chip-success' : 'chip-warning'">{{ managedDevices.length }} 台受管理设备</span><span class="chip">{{ state.conversationMessages.length }} 条最近记录</span></div>
-      </div>
-      <!-- 「开关打开但没勾任何设备」是最容易踩的坑：口令测试正常但对话监听永远拿不到消息
-           （songloft-org/songloft-plugin-miot#104）——只轮询 managed 设备，未勾选就整台都不进池 -->
-      <div v-if="state.config.conversation_monitor_enabled && !managedDevices.length" class="dependency-hint"><SlIcon name="warning" :size="18" /><span>尚未勾选任何受管理设备，对话监听不会工作。请到"设备设置"勾选要监听的音箱。</span></div>
-      <div class="field-actions"><SlButton variant="text" label="刷新记录" icon="refresh" @click="refreshConversation" /></div>
-    </div>
-    <div class="form-body">
-      <button type="button" class="advanced-toggle" @click="conversationMessagesExpanded = !conversationMessagesExpanded">
-        <span>{{ conversationMessagesExpanded ? '收起最近对话记录' : '展开最近对话记录' }}</span>
-        <SlIcon :name="conversationMessagesExpanded ? 'expand_less' : 'expand_more'" :size="20" />
-      </button>
-      <div v-if="conversationMessagesExpanded" class="sub-panel">
-        <div v-for="item in state.conversationMessages" :key="String(item.id || item.timestamp)" class="list-item">
-          <div class="list-item-copy"><strong class="list-item-title">{{ item.query || item.text || '未识别内容' }}</strong><span class="list-item-subtitle">{{ item.device_name || item.device_id || '设备' }} · {{ item.answer || '暂无回复' }}</span></div>
-        </div>
-        <div v-if="!state.conversationMessages.length" class="empty-state">暂无对话记录</div>
-      </div>
-      <div v-else class="collapsed-summary">
-        <span class="chip">{{ state.conversationMessages.length }} 条最近对话记录</span>
-      </div>
-    </div>
-    <div class="form-body">
-      <h3 class="card-title">Webhook 回调</h3>
-      <div class="inline-fields webhook-fields"><SlInput v-model="webhookName" placeholder="名称（可选）" aria-label="Webhook 名称" /><SlInput v-model="webhookUrl" placeholder="https://..." aria-label="Webhook URL" /><SlButton variant="filled" label="添加" @click="addHook" /></div>
+  <SectionCard class="voice-header-switch-card conversation-header-card" title="对话监听" icon="ear">
+    <template #actions>
+      <span v-if="state.config.conversation_monitor_enabled" class="conversation-status-dots">
+        <span class="status-dot" :class="conversationSocket ? 'is-ok' : 'is-info'" :title="conversationSocket ? 'WebSocket 已连接' : '轮询回落中'" />
+        <span class="status-dot" :class="managedDevices.length ? 'is-ok' : 'is-warn'" :title="`${managedDevices.length} 台受管理设备`" />
+      </span>
+      <span class="voice-header-switch" title="启用对话监听">
+        <SlSwitch aria-label="启用对话监听" :model-value="state.config.conversation_monitor_enabled" @update:model-value="setConversationEnabled" />
+      </span>
+    </template>
+    <div class="form-body conversation-webhook-body">
+      <h3 class="card-title webhook-title-row">Webhook 回调<SlSwitch v-model="webhookEnabled" aria-label="启用 Webhook 回调" /></h3>
+      <div v-if="webhookEnabled" class="inline-fields webhook-fields"><input v-model="webhookName" type="text" class="sl-input" placeholder="名称（可选）" aria-label="Webhook 名称" :disabled="webhookSaving" @keyup.enter="addHook" @keyup.esc="cancelHook" @blur="addHook" /><input v-model="webhookUrl" type="text" class="sl-input" placeholder="https://..." aria-label="Webhook URL" :disabled="webhookSaving" @keyup.enter="addHook" @keyup.esc="cancelHook" @blur="addHook" /></div>
       <div v-for="hook in state.webhooks" :key="hook.id" class="list-item"><div class="list-item-copy"><strong class="list-item-title">{{ hook.name || hook.url }}</strong><span class="list-item-subtitle">{{ hook.url }}</span></div><SlButton variant="icon" icon="delete" title="删除 Webhook" @click="removeHook(hook.id)" /></div>
+    </div>
+    <div class="form-body conversation-status-body">
+      <div class="field-grid conversation-inline-fields">
+        <div class="field conversation-inline-field">
+          <label class="field-label">轮询间隔</label>
+          <div class="poll-interval-control">
+            <SlInput :model-value="pollInterval" type="number" class="poll-interval-input" @update:model-value="pollInterval = $event" @change="saveNumber('conversation_poll_interval', pollInterval, 1, 30)" />
+            <span class="poll-interval-unit">秒</span>
+          </div>
+        </div>
+      </div>
+      <div class="conversation-status-card">
+        <div class="conversation-status-row">
+          <button type="button" class="advanced-toggle conversation-history-toggle" @click="conversationMessagesExpanded = !conversationMessagesExpanded">
+            <span>{{ conversationMessagesExpanded ? '收起最近对话记录' : '展开最近对话记录' }}</span>
+            <SlIcon :name="conversationMessagesExpanded ? 'expand_less' : 'expand_more'" :size="20" />
+          </button>
+          <div class="field-actions"><SlButton variant="tonal" class="input-style-btn" label="刷新" icon="refresh" @click="refreshConversation" /></div>
+        </div>
+        <!-- 「开关打开但没勾任何设备」是最容易踩的坑：口令测试正常但对话监听永远拿不到消息
+             （songloft-org/songloft-plugin-miot#104）——只轮询 managed 设备，未勾选就整台都不进池 -->
+        <div v-if="state.config.conversation_monitor_enabled && !managedDevices.length" class="dependency-hint"><SlIcon name="warning" :size="18" /><span>未勾选受管理设备，监听不会工作；请到"设备设置"勾选。</span></div>
+        <div v-if="conversationMessagesExpanded" class="sub-panel">
+          <div v-for="item in state.conversationMessages" :key="String(item.id || item.timestamp)" class="list-item">
+            <div class="list-item-copy"><strong class="list-item-title">{{ item.query || item.text || '未识别内容' }}</strong><span class="list-item-subtitle">{{ item.device_name || item.device_id || '设备' }} · {{ item.answer || '暂无回复' }}</span></div>
+          </div>
+          <div v-if="!state.conversationMessages.length" class="empty-state">暂无对话记录</div>
+        </div>
+      </div>
     </div>
   </SectionCard>
 
-  <SectionCard title="歌曲索引" icon="database" description="索引供语音口令快速匹配歌曲和歌单。">
-    <div class="form-body">
-      <div class="status-panel status-panel-inset"><div class="status-chips"><span class="chip" :class="state.indexStatus.ready || state.indexStatus.is_ready ? 'chip-success' : 'chip-warning'">{{ state.indexStatus.ready || state.indexStatus.is_ready ? '索引就绪' : '索引未就绪' }}</span><span class="chip">{{ state.indexStatus.song_count || 0 }} 首歌曲</span><span class="chip">{{ state.indexStatus.playlist_count || 0 }} 个歌单</span></div></div>
-      <div class="field"><label class="field-label">最大索引歌曲数</label><SlInput :model-value="maxIndex" type="number" @update:model-value="maxIndex = $event" @change="saveNumber('max_song_index', maxIndex, 1000, 100000)" /></div>
-      <div class="field-actions"><SlButton variant="outlined" label="刷新索引" icon="refresh" @click="refreshIndex" /></div>
-    </div>
+  <SectionCard title="歌曲索引" icon="database">
+    <div class="status-panel status-panel-inset index-status-row"><div class="status-chips"><span class="chip" :class="state.indexStatus.ready || state.indexStatus.is_ready ? 'chip-success' : 'chip-warning'">{{ state.indexStatus.ready || state.indexStatus.is_ready ? '索引就绪' : '索引未就绪' }}</span><span class="chip">{{ state.indexStatus.song_count || 0 }} 首歌曲</span><span class="chip">{{ state.indexStatus.playlist_count || 0 }} 个歌单</span></div></div>
+    <SettingRow class="index-limit-row" title="最大索引歌曲数">
+      <div class="index-refresh-control">
+        <SlInput v-model="maxIndex" class="index-limit-input" type="number" aria-label="最大索引歌曲数" @change="saveNumber('max_song_index', maxIndex, 1000, 100000)" />
+        <SlButton variant="tonal" class="input-style-btn" label="刷新" icon="refresh" @click="refreshIndex" />
+      </div>
+    </SettingRow>
   </SectionCard>
   </div>
 
   <div v-show="voicePanel === 'commands'" class="voice-panel" data-voice-panel="commands">
-  <SectionCard title="语音口令" icon="mic" description="为每种操作维护可识别的口令词；添加、删除和启停都会立即保存。">
-    <SettingRow title="启用语音口令" :subtitle="state.config.conversation_monitor_enabled ? '将对话监听结果交给播放器执行' : '需要先开启对话监听'">
-      <SlSwitch aria-label="启用语音口令" :model-value="state.config.voice_command_enabled" :disabled="!state.config.conversation_monitor_enabled" @update:model-value="setVoiceEnabled" />
-    </SettingRow>
-    <div v-if="!state.config.conversation_monitor_enabled" class="dependency-hint"><SlIcon name="warning" :size="18" /><span>需要先开启"对话监听"才能使用语音口令。</span></div>
-    <div v-if="state.config.voice_command_enabled" class="dependency-hint"><SlIcon name="info" :size="18" /><span>口令触发后，音箱会先播完自身的语音回复，再由插件打断并开始播放，中间会有短暂延迟。</span></div>
+  <SectionCard class="voice-header-switch-card" title="语音口令" icon="mic">
+    <template #actions>
+      <span class="voice-header-switch" title="启用语音口令">
+        <SlSwitch aria-label="启用语音口令" :model-value="state.config.voice_command_enabled" :disabled="!state.config.conversation_monitor_enabled" @update:model-value="setVoiceEnabled" />
+      </span>
+    </template>
+    <div v-if="!state.config.conversation_monitor_enabled" class="dependency-hint"><SlIcon name="warning" :size="18" /><span>需要先开启“对话监听”才能使用语音口令。</span></div>
     <div class="form-body">
       <button type="button" class="advanced-toggle" @click="voiceCommandsExpanded = !voiceCommandsExpanded">
         <span>{{ voiceCommandsExpanded ? '收起语音口令配置' : '展开语音口令配置' }}</span>
@@ -653,45 +549,57 @@ async function deleteMemoryRecord(id?: string): Promise<void> {
               <span>{{ keyword }}</span>
               <button type="button" title="删除口令词" :aria-label="`删除口令词 ${keyword}`" :disabled="commandSaving" @click="removeKeyword(command, index, keywordIndex)"><SlIcon name="close" :size="14" /></button>
             </span>
-          </div>
-          <div class="command-add-row">
-            <SlInput :model-value="commandInputs[commandKey(command, index)] || ''" :input-key="commandInputVersions[commandKey(command, index)] || 0" placeholder="添加口令词" aria-label="添加口令词" @update:model-value="commandInputs[commandKey(command, index)] = $event" @submit="addKeyword(command, index)" />
-            <SlButton variant="icon" icon="add" title="添加口令词" :disabled="commandSaving" @click="addKeyword(command, index)" />
+            <input
+              v-if="addingKeywordKey === commandKey(command, index)"
+              v-model="newKeyword"
+              v-keyword-focus
+              type="text"
+              class="sl-input keyword-add-input"
+              placeholder="输入口令词，回车保存"
+              aria-label="添加口令词"
+              :disabled="commandSaving"
+              @keyup.enter="commitAddKeyword(command, index)"
+              @keyup.esc="cancelAddKeyword(commandKey(command, index))"
+              @blur="commitAddKeyword(command, index)"
+            />
+            <button v-else type="button" class="keyword-add-btn" title="添加口令词" aria-label="添加口令词" :disabled="commandSaving" @click="startAddKeyword(commandKey(command, index))">
+              <SlIcon name="add" :size="16" />
+            </button>
           </div>
         </div>
         <div v-if="!state.voiceCommands.length" class="empty-state">暂无语音口令</div>
-        <div class="field-actions"><SlButton variant="text" label="恢复默认" icon="restart_alt" :disabled="commandSaving" @click="resetCommands" /></div>
+        <div class="field-actions">
+          <SlButton variant="filled" block label="收起配置" icon="expand_less" @click="voiceCommandsExpanded = false" />
+          <SlButton variant="filled" block label="恢复默认" icon="restart_alt" :disabled="commandSaving" @click="resetCommands" />
+        </div>
       </div>
       <div v-else class="collapsed-summary">
-        <span class="chip">{{ state.voiceCommands.length }} 条语音口令</span>
+        <span class="collapsed-hint"><SlIcon name="info" :size="18" /><span>触发后先播完小爱回复再切歌，有短暂延迟。</span></span>
       </div>
     </div>
-    <div class="command-test-panel">
-      <strong>口令测试</strong>
-      <p>模拟当前所选设备收到语音口令，会实际执行匹配到的操作。</p>
-      <div class="inline-fields"><SlInput v-model="commandTestQuery" placeholder="例如：我今天想听周杰伦的晴天" aria-label="口令测试输入" @submit="testCommand" /><SlButton variant="filled" label="执行测试" icon="play_arrow" :disabled="commandTestBusy || !state.currentDeviceId" @click="testCommand" /></div>
+    <div class="command-test-panel voice-command-test-panel">
+      <div class="inline-fields command-test-fields"><SlInput v-model="commandTestQuery" placeholder="例如：我今天想听周杰伦的晴天" aria-label="口令测试输入" @submit="testCommand" /><SlButton variant="tonal" class="input-style-btn command-test-btn" label="测试" icon="play_arrow" :disabled="commandTestBusy || !state.currentDeviceId" @click="testCommand" /></div>
       <pre v-if="commandTestResult" class="result-pre" :class="commandTestSuccess ? 'result-success' : 'result-error'">{{ commandTestResult }}</pre>
     </div>
   </SectionCard>
   </div>
 
   <div v-show="voicePanel === 'memory'" class="voice-panel" data-voice-panel="memory">
-  <SectionCard title="语音记忆" icon="memory" description="记录用户说法与歌曲实体的对应关系，减少重复 AI 分析。">
-    <SettingRow title="启用语音记忆" subtitle="关闭后保留历史记忆，但不再写入新记录"><SlSwitch aria-label="启用语音记忆" :model-value="state.config.voice_memory_enabled" @update:model-value="setSwitch('voice_memory_enabled', $event)" /></SettingRow>
+  <SectionCard class="voice-header-switch-card memory-list-card" title="语音记忆" icon="memory">
+    <template #actions>
+      <span class="voice-header-switch" title="启用语音记忆">
+        <SlSwitch aria-label="启用语音记忆" :model-value="state.config.voice_memory_enabled" @update:model-value="setSwitch('voice_memory_enabled', $event)" />
+      </span>
+    </template>
     <div class="form-body">
-      <button type="button" class="advanced-toggle" @click="toggleMemoryExpanded">
-        <span>{{ memoryExpanded ? '收起语音记忆' : '展开语音记忆' }}</span>
-        <SlIcon :name="memoryExpanded ? 'expand_less' : 'expand_more'" :size="20" />
-      </button>
-      <div v-if="memoryExpanded" class="sub-panel memory-list">
-        <div class="field"><label class="field-label">自动学习记忆上限（10-5000）</label><SlInput :model-value="maxMemory" type="number" @update:model-value="maxMemory = $event" @change="saveNumber('voice_memory_max_records', maxMemory, 10, 5000)" /><p class="field-help">手动添加的别名不计入此上限，也不会被自动淘汰。</p></div>
-        <div class="status-chips"><span class="chip">已保存 {{ state.memoryStats.recordCount || state.memoryStats.queryCount || 0 }} 条</span><span class="chip">已学习 {{ state.memoryStats.entityCount || 0 }} 首</span><span class="chip">本地命中 {{ state.memoryStats.localHitCount || state.memoryStats.hitCount || 0 }} 次</span></div>
-        <div class="field-actions"><SlButton variant="text" label="刷新" icon="refresh" @click="ensureMemoryLoaded(true)" /><SlButton variant="text" label="清空全部" icon="delete_sweep" @click="clearMemory" /></div>
+      <div class="sub-panel memory-list">
+        <div class="field memory-limit-field"><label class="field-label">记忆上限(10-5000)</label><div class="memory-limit-row"><SlInput :model-value="maxMemory" type="number" @update:model-value="maxMemory = $event" @change="saveNumber('voice_memory_max_records', maxMemory, 10, 5000)" /></div></div>
+        <div class="field memory-manage-field"><label class="field-label">记忆管理</label><div class="memory-limit-row"><div class="field-actions"><SlButton variant="tonal" class="input-style-btn" title="刷新" icon="refresh" @click="ensureMemoryLoaded(true)" /><SlButton variant="tonal" class="input-style-btn" title="清空" icon="delete_sweep" @click="clearMemory" /></div></div></div>
         <div class="memory-list-body">
           <div v-for="entity in state.memoryEntities" :key="String(entity.canonicalKey || entity.canonical_key)" class="memory-entity">
-            <div class="list-item"><div class="list-item-copy"><strong class="list-item-title">{{ entity.songName || '未命名歌曲' }}{{ entity.artist ? ` · ${entity.artist}` : '' }}</strong><span class="list-item-subtitle">{{ memoryAliases(entity).length }} 种说法</span></div><SlButton variant="icon" :icon="expandedMemory === String(entity.canonicalKey || entity.canonical_key) ? 'expand_less' : 'expand_more'" title="展开记忆" @click="expandedMemory = expandedMemory === String(entity.canonicalKey || entity.canonical_key) ? null : String(entity.canonicalKey || entity.canonical_key)" /><SlButton variant="icon" icon="delete" title="删除歌曲记忆" @click="deleteMemoryEntity(String(entity.canonicalKey || entity.canonical_key), entity.songName || '歌曲')" /></div>
-            <div v-if="expandedMemory === String(entity.canonicalKey || entity.canonical_key)" class="memory-aliases">
-              <div v-for="(alias, index) in memoryAliases(entity)" :key="alias.id || index" class="memory-alias-row"><span>{{ alias.query || alias.alias || '未命名说法' }}</span><SlButton v-if="alias.id" variant="icon" icon="close" title="删除这条记忆" @click="deleteMemoryRecord(alias.id)" /></div>
+            <div class="list-item"><div class="list-item-copy"><strong class="list-item-title">{{ entity.songName || '未命名歌曲' }}{{ entity.artist ? ` · ${entity.artist}` : '' }}</strong></div><SlButton variant="icon" :icon-size="18" :icon="expandedMemory === String(entity.canonicalKey || entity.canonical_key) ? 'expand_less' : 'expand_more'" title="展开记忆" @click="expandedMemory = expandedMemory === String(entity.canonicalKey || entity.canonical_key) ? null : String(entity.canonicalKey || entity.canonical_key)" /><SlButton variant="icon" :icon-size="18" icon="delete" title="删除歌曲记忆" @click="deleteMemoryEntity(String(entity.canonicalKey || entity.canonical_key), entity.songName || '歌曲')" /></div>
+            <div v-if="expandedMemory === String(entity.canonicalKey || entity.canonical_key)" class="memory-aliases command-keywords">
+              <span v-for="(alias, index) in memoryAliases(entity)" :key="alias.id || index" class="command-keyword"><span>{{ alias.query || alias.alias || '未命名说法' }}</span><button v-if="alias.id" type="button" title="删除这条说法" :aria-label="`删除说法 ${alias.query || alias.alias || '未命名说法'}`" @click="deleteMemoryRecord(alias.id)"><SlIcon name="close" :size="14" /></button></span>
             </div>
           </div>
           <div v-if="!state.memoryEntities.length" class="empty-state">暂无可聚合的歌曲记忆</div>
@@ -699,62 +607,71 @@ async function deleteMemoryRecord(id?: string): Promise<void> {
           <div v-if="state.memoryAmbiguous.length" class="field-help">最近歧义 {{ state.memoryAmbiguous.length }} 条</div>
         </div>
       </div>
-      <div v-else class="collapsed-summary">
-        <span class="chip">记忆数据按需加载</span>
-      </div>
+      <div class="status-chips memory-status-chips"><span class="chip">已保存 {{ state.memoryStats.recordCount || state.memoryStats.queryCount || 0 }} 条</span><span class="chip">已学习 {{ state.memoryStats.entityCount || 0 }} 首</span><span class="chip">本地命中 {{ state.memoryStats.localHitCount || state.memoryStats.hitCount || 0 }} 次</span></div>
     </div>
   </SectionCard>
   </div>
 
   <div v-show="voicePanel === 'intelligence'" class="voice-panel" data-voice-panel="intelligence">
-  <SectionCard title="外部搜索" icon="search" description="本地曲库未命中时，按优先级调用已启用的搜索源。">
-    <SettingRow title="启用外部搜索" :subtitle="state.config.voice_command_enabled ? '搜索源需要返回 topone 格式结果' : '需要先开启语音口令'"><SlSwitch aria-label="启用外部搜索" :model-value="state.config.external_search_enabled" :disabled="!state.config.voice_command_enabled" @update:model-value="setExternalSearchEnabled" /></SettingRow>
-    <div v-if="!state.config.voice_command_enabled" class="dependency-hint"><SlIcon name="warning" :size="18" /><span>需要先开启"语音口令"才能使用外部搜索。</span></div>
-    <div class="form-body">
-      <div class="field"><label class="field-label">搜索优先级</label><SlSelect :model-value="state.config.search_priority" :options="searchPriorityOptions" aria-label="搜索优先级" @update:model-value="saveConfig({ search_priority: $event as 'parallel' | 'local_first' | 'external_first' })" /></div>
-      <div class="field-grid"><div class="field"><label class="field-label">超时（秒）</label><SlInput :model-value="externalSearchTimeout" type="number" aria-label="外部搜索超时" @update:model-value="externalSearchTimeout = $event" @change="saveConfig({ external_search_timeout: Math.max(3, Math.min(60, Number(externalSearchTimeout) || 6)) })" /></div><div class="field setting-field-control"><label class="field-label">不入库直接播放</label><SlSwitch :model-value="state.config.external_search_no_import" @update:model-value="setSwitch('external_search_no_import', $event)" /></div></div>
-      <div class="field-grid"><div class="field setting-field-control"><label class="field-label">自动追加到歌单</label><SlSwitch :model-value="appendPlaylistEnabled" @update:model-value="setAppendPlaylistEnabled" /></div><div v-if="appendPlaylistEnabled" class="field"><label class="field-label">目标歌单</label><SlSelect :model-value="state.config.external_search_playlist_id" :options="playlistOptions" searchable search-placeholder="搜索歌单" aria-label="目标歌单" @update:model-value="setAppendPlaylistId" /></div></div>
-      <h3 class="card-title">已安装搜索源</h3>
-      <div class="field-grid">
-        <div class="field">
-          <label class="field-label">快速选择</label>
-          <SlSelect
-            :model-value="selectedProviderId"
-            :options="searchProviderOptions"
-            allow-empty
-            placeholder="选择后立即添加/启用"
-            aria-label="选择已安装搜索源"
-            @update:model-value="applyProvider"
-          />
-        </div>
-        <div class="field setting-field-control">
-          <label class="field-label">操作</label>
-          <div class="field-actions field-actions-tight">
-            <SlButton variant="outlined" label="刷新" icon="refresh" @click="refreshSearchProviders" />
-          </div>
-        </div>
-      </div>
-      <h3 class="card-title section-subtitle">已配置源</h3>
-      <div v-for="source in state.config.external_search_sources" :key="source.id" class="sub-panel sub-panel-inset">
-        <!-- 各包一层 .field 是为了拿到与其它表单行一致的 16px 行距：.field-grid 的
-             row-gap 是 0，裸 input 会挤在一起。.field-grid 用 flex 而非 grid 的
-             原因见 style.css（songloft-org/songloft-plugin-miot#79）。 -->
-        <div class="field-grid"><div class="field"><SlInput v-model="sourceDrafts[source.id].name" placeholder="显示名称" @change="saveSources().catch(() => {})" @submit="saveSources().catch(() => {})" /></div><div class="field"><SlInput v-model="sourceDrafts[source.id].url" placeholder="接口地址" @change="saveSources().catch(() => {})" @submit="saveSources().catch(() => {})" /></div></div>
-        <SlInput v-model="sourceDrafts[source.id].token" type="password" placeholder="Bearer Token（可选）" @change="saveSources().catch(() => {})" @submit="saveSources().catch(() => {})" />
-        <SettingRow title="启用此源"><SlSwitch :model-value="sourceDrafts[source.id].enabled" @update:model-value="sourceDrafts[source.id].enabled = $event; saveSources().catch(() => {})" :aria-label="`启用搜索源 ${sourceDrafts[source.id].name || source.id}`" /></SettingRow>
-        <div class="field-actions"><SlButton variant="text" label="移除" icon="delete" @click="removeSource(source.id)" /></div>
-      </div>
-      <div v-if="!state.config.external_search_sources.length" class="empty-state">暂无已配置源，从上方「快速选择」添加，或手动添加</div>
-      <div class="field-actions">
-        <SlButton variant="outlined" label="手动添加搜索源" icon="add" @click="showManualAdd = !showManualAdd" />
-      </div>
-      <div v-if="showManualAdd" class="sub-panel sub-panel-inset"><div class="field-grid"><div class="field"><SlInput v-model="newSourceName" placeholder="新源名称" /></div><div class="field"><SlInput v-model="newSourceUrl" placeholder="接口 URL" /></div></div><SlInput v-model="newSourceToken" type="password" placeholder="Token（可选）" /><div class="field-actions"><SlButton variant="outlined" label="添加" icon="add" @click="addSource" /><SlButton variant="text" label="取消" @click="showManualAdd = false" /></div></div>
-      <div class="field"><label class="field-label">接口测试</label><div class="inline-fields"><SlInput v-model="sourceTestQuery" placeholder="输入测试关键字" @submit="testSource" /><SlButton variant="outlined" label="测试" @click="testSource" /></div><pre v-if="sourceTestResult" class="result-pre">{{ sourceTestResult }}</pre></div>
-    </div>
+  <SectionCard class="voice-header-switch-card" title="飞牛音乐搜索" icon="search">
+    <template #actions>
+      <span class="voice-header-switch" title="音乐库搜索">
+        <SlSwitch aria-label="音乐库搜索" :model-value="state.config.fnmusic_local_search_enabled" @update:model-value="setSwitch('fnmusic_local_search_enabled', $event)" />
+      </span>
+    </template>
+    <SettingRow class="online-search-row" title="联网搜索">
+      <template #detail>
+        <span class="online-search-note">（需要安装<a class="online-search-ext-link" href="https://github.com/javycoder/fnos_music_ext" target="_blank" rel="noopener noreferrer">飞牛音乐扩展</a>）</span>
+      </template>
+      <SlSwitch aria-label="联网搜索" :model-value="state.config.fnmusic_online_search_enabled" @update:model-value="setSwitch('fnmusic_online_search_enabled', $event)" />
+    </SettingRow>
+    <SettingRow title="歌曲本地搜索结果上限（1-500）">
+      <SlInput v-model="searchLimits.fnmusic_local_search_limit" class="search-limit-input" type="number" aria-label="歌曲本地搜索结果上限" @change="saveSearchLimit('fnmusic_local_search_limit', searchLimits.fnmusic_local_search_limit, 1, 500)" />
+    </SettingRow>
+    <SettingRow title="歌曲联网搜索结果上限（1-200）">
+      <SlInput v-model="searchLimits.fnmusic_online_search_limit" class="search-limit-input" type="number" aria-label="歌曲联网搜索结果上限" @change="saveSearchLimit('fnmusic_online_search_limit', searchLimits.fnmusic_online_search_limit, 1, 200)" />
+    </SettingRow>
+    <SettingRow title="歌单搜索结果上限（1-500）">
+      <SlInput v-model="searchLimits.fnmusic_playlist_search_limit" class="search-limit-input" type="number" aria-label="歌单搜索结果上限" @change="saveSearchLimit('fnmusic_playlist_search_limit', searchLimits.fnmusic_playlist_search_limit, 1, 500)" />
+    </SettingRow>
   </SectionCard>
 
-  <SectionCard title="AI 设置" icon="auto_awesome" description="模型连接、口令分析、AI 对话和长期记忆在同一处配置。">
-    <div class="form-body"><SlButton label="打开 AI 设置" icon="auto_awesome" variant="outlined" @click="navigation.settingsCategory = 'ai'" /></div>
-  </SectionCard>
   </div>
 </template>
+
+<style scoped>
+/* 口令测试：输入框、测试按钮同一行（结果仍独占下方）；原「口令测试」标题已移除 */
+.voice-command-test-panel { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.voice-command-test-panel > .inline-fields { flex: 1 1 260px; min-width: 0; }
+.voice-command-test-panel > .result-pre { flex: 0 0 100%; }
+/* 对话监听/语音口令/语音记忆/飞牛音乐搜索的总开关移到标题栏右侧 */
+.voice-header-switch-card :deep(.section-heading-actions) { margin-left: auto; }
+.voice-header-switch { display: inline-flex; align-items: center; }
+/* 对话监听：状态点紧跟标题文字，开关仍推到最右 */
+.conversation-header-card :deep(.section-heading-actions) { flex: 1; margin-left: 0; display: inline-flex; align-items: center; }
+.conversation-header-card .voice-header-switch { margin-left: auto; }
+/* 三个上限行复用 SettingRow：字体/行高/垂直居中/右对齐/分割线与上方两个开关完全一致，
+   这里只把输入框收窄到约 4 位数字宽度。 */
+.search-limit-input { width: 68px; }
+/* 最大索引歌曲数：同样用 SettingRow，标题在左，输入框 + 刷新按钮在右同一行 */
+.index-refresh-control { display: flex; align-items: center; gap: 8px; }
+.index-limit-input { width: 84px; }
+/* 状态行与这一行之间加同款分割线，两端与卡片边框齐平 */
+.index-limit-row { border-top: 1px solid var(--md-outline-variant); }
+/* 语音记忆统计标签：从小卡片(sub-panel)移出后放到卡片底部，水平居中；
+   上方加一条与卡片内容等宽（form-body 内容边界）的分割线，两端与上方记忆列表对齐。 */
+/* Webhook 回调标题行：标题贴左、启用开关贴右，同行显示。 */
+.webhook-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.memory-status-chips {
+  justify-content: center;
+  padding-top: 12px;
+  border-top: 1px solid var(--md-outline-variant);
+}
+/* 语音记忆的每种说法复用语音口令的 .command-keywords/.command-keyword 胶囊样式，
+   胶囊内 X 按钮点击删除对应说法，与口令词胶囊保持同一套外观。 */
+</style>
